@@ -3,6 +3,7 @@
 #include <QAbstractSocket>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QUrl>
 
 TcpMgr::~TcpMgr()
 {
@@ -41,10 +42,10 @@ TcpMgr::TcpMgr()
         _b_recv_pending = false;
         _message_id = 0;
         _message_len = 0;
-        _socket.connectToHost(_host, _port);
+        _socket.open(QUrl(QStringLiteral("ws://%1:%2/chat").arg(_host).arg(_port)));
     });
 
-    QObject::connect(&_socket, &QTcpSocket::connected, [&]() {
+    QObject::connect(&_socket, &QWebSocket::connected, [&]() {
         qDebug() << "Connected to server!";
         if (_reconnecting)
         {
@@ -56,10 +57,11 @@ TcpMgr::TcpMgr()
         emit sig_con_success(true);
     });
 
-    QObject::connect(&_socket, &QTcpSocket::readyRead, [&]() {
-        // when data is readable, read all of it
-        // read all data and append it to the buffer
-        _buffer.append(_socket.readAll());
+    QObject::connect(&_socket, &QWebSocket::binaryMessageReceived, [&](const QByteArray& message) {
+        // when a binary message arrives, append it to the buffer; one WebSocket message
+        // normally carries one complete chat frame, but the parser below still tolerates
+        // several frames in one message
+        _buffer.append(message);
 
         forever
         {
@@ -107,7 +109,11 @@ TcpMgr::TcpMgr()
         }
     });
 
-    QObject::connect(&_socket, QOverload<QAbstractSocket::SocketError>::of(&QTcpSocket::errorOccurred), [this](QAbstractSocket::SocketError socketError) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    QObject::connect(&_socket, &QWebSocket::errorOccurred, [this](QAbstractSocket::SocketError socketError) {
+#else
+    QObject::connect(&_socket, QOverload<QAbstractSocket::SocketError>::of(&QWebSocket::error), [this](QAbstractSocket::SocketError socketError) {
+#endif
         Q_UNUSED(socketError)
         qDebug() << "Error:" << _socket.errorString();
         if (_logged_in && !_manual_close && !_kicked)
@@ -122,7 +128,7 @@ TcpMgr::TcpMgr()
     });
 
     // handle the disconnection
-    QObject::connect(&_socket, &QTcpSocket::disconnected, [this]() {
+    QObject::connect(&_socket, &QWebSocket::disconnected, [this]() {
         qDebug() << "Disconnected from server.";
         // drop any half-parsed frame so the next session starts clean
         _buffer.clear();
@@ -673,7 +679,7 @@ void TcpMgr::slot_tcp_connect(ServerInfo si)
     _b_recv_pending = false;
     _message_id = 0;
     _message_len = 0;
-    _socket.connectToHost(si.Host, _port);
+    _socket.open(QUrl(QStringLiteral("ws://%1:%2/chat").arg(si.Host).arg(_port)));
 }
 
 void TcpMgr::slot_send_data(ReqId reqId, QByteArray dataBytes)
@@ -697,7 +703,7 @@ void TcpMgr::slot_send_data(ReqId reqId, QByteArray dataBytes)
     block.append(dataBytes);
 
     // send data
-    _socket.write(block);
+    _socket.sendBinaryMessage(block);
     if (id != ID_FILE_MSG_REQ)
         qDebug() << "tcp mgr send byte data is " << block;
 }

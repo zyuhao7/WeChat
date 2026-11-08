@@ -3,13 +3,15 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""End-to-end TCP smoke test for the ChatServer protocol.
+"""End-to-end WebSocket smoke test for the ChatServer protocol.
 
 Covers: chat login, user search, add-friend apply + notify, friend auth +
 notify, text chat message + notify. Requires the stack running and mock
 accounts seeded (scripts/mock_accounts.sh).
 """
+import base64
 import json
+import os
 import socket
 import struct
 import sys
@@ -57,28 +59,110 @@ def http_post(path, obj):
 
 
 class Conn:
+    """Minimal RFC6455 client: one WebSocket binary message carries one chat frame."""
+
     def __init__(self, host, port, name):
         self.name = name
         self.sock = socket.create_connection((host, int(port)), timeout=5)
         self.sock.settimeout(5)
+        self._buf = b""
         self.pending = []
+        self._handshake(host, int(port))
+
+    def _handshake(self, host, port):
+        key = base64.b64encode(os.urandom(16)).decode()
+        request = (
+            "GET /chat HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(request.encode())
+        response = b""
+        while b"\r\n\r\n" not in response:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError(f"{self.name}: handshake closed")
+            response += chunk
+        head, _, self._buf = response.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0]
+        if b" 101 " not in status:
+            raise ConnectionError(f"{self.name}: websocket upgrade failed: {status!r}")
+
+    @staticmethod
+    def _frame(opcode, payload):
+        # client-to-server frames must be masked
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", length)
+        mask = os.urandom(4)
+        header += mask
+        return bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError(f"{self.name}: connection closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _read_frame(self):
+        first, second = self._read_exact(2)
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._read_exact(8))[0]
+        mask = self._read_exact(4) if masked else None
+        payload = self._read_exact(length)
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return fin, opcode, payload
+
+    def _recv_message(self):
+        data = b""
+        while True:
+            fin, opcode, payload = self._read_frame()
+            if opcode == 0x9:  # ping
+                self.sock.sendall(self._frame(0xA, payload))
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                raise EOFError(f"{self.name}: connection closed")
+            if opcode in (0x1, 0x2):
+                data = payload
+            elif opcode == 0x0:  # continuation
+                data += payload
+            else:
+                raise ConnectionError(f"{self.name}: unexpected opcode {opcode}")
+            if fin:
+                return data
 
     def send(self, mid, obj):
         body = json.dumps(obj).encode()
-        self.sock.sendall(struct.pack(">HH", mid, len(body)) + body)
-
-    def _read(self, n):
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise EOFError(f"{self.name}: connection closed")
-            buf += chunk
-        return buf
+        self.sock.sendall(self._frame(0x2, struct.pack(">HH", mid, len(body)) + body))
 
     def recv(self):
-        mid, ln = struct.unpack(">HH", self._read(4))
-        body = json.loads(self._read(ln).decode())
+        message = self._recv_message()
+        if len(message) < 4:
+            raise ConnectionError(f"{self.name}: short frame")
+        mid, ln = struct.unpack(">HH", message[:4])
+        body = json.loads(message[4:4 + ln].decode())
         return mid, body
 
     def expect(self, mid, what):
@@ -93,6 +177,10 @@ class Conn:
             self.pending.append((m, b))
 
     def close(self):
+        try:
+            self.sock.sendall(self._frame(0x8, b""))
+        except OSError:
+            pass
         self.sock.close()
 
 
@@ -107,13 +195,13 @@ def tcp_login(cred, name):
     c = Conn(cred["host"], cred["port"], name)
     c.send(MSG_LOGIN, {"uid": cred["uid"], "token": cred["token"]})
     rsp = c.expect(MSG_LOGIN_RSP, name)
-    check(f"{name} tcp login", rsp.get("error") == 0, f"error={rsp.get('error')}")
+    check(f"{name} ws login", rsp.get("error") == 0, f"error={rsp.get('error')}")
     check(f"{name} login payload", rsp.get("name") == name, f"name={rsp.get('name')}")
     return c
 
 
 def main():
-    # Fetch A's rendezvous first, then TCP-login A so its server's login
+    # Fetch A's rendezvous first, then WebSocket-login A so its server's login
     # count rises before B asks for a server — this spreads A and B onto
     # different ChatServers and exercises the cross-node gRPC notify path.
     a_cred = login("mock1@test.com")

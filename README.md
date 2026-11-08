@@ -11,13 +11,14 @@
 - **Backend services**: GateServer (HTTP gateway), StatusServer (status and scheduling),
   ChatServer (long connections and messaging), VerifyServer (email verification codes, Node.js)
 - **Data**: Redis for caching and online state, MySQL as the primary store
-- **Protocols**: a custom TCP frame between client and ChatServer, protobuf / gRPC between services
+- **Protocols**: a WebSocket binary channel between client and ChatServer (each message carries a
+  4-byte frame header + JSON body), protobuf / gRPC between services
 
 ## 🚀 Highlights
 
-- **Asynchronous, multi-threaded I/O**: GateServer runs on Drogon's multi-loop HTTP framework;
-  ChatServer uses a Boost.Asio `io_context` thread pool with one session object per connection,
-  designed for high-concurrency long connections
+- **Asynchronous, multi-threaded I/O**: GateServer and ChatServer both run on Drogon's multi-loop
+  framework (HTTP and WebSocket respectively), with one session object per connection, designed
+  for high-concurrency long connections
 - **Horizontally scalable**: ChatServer runs as multiple nodes that talk to each other over
   gRPC, and a new login can kick the stale connection on another node
 - **End-to-end IM flow**: code-based registration → login for a token → friend list → request /
@@ -29,7 +30,7 @@
 | Layer | Technology |
 |-------|------------|
 | Client | C++, Qt 6, ElaWidgetTools, QSS, QPainter |
-| Backend | C++, Drogon, Boost.Asio / Beast, gRPC, protobuf |
+| Backend | C++, Drogon (HTTP / WebSocket), Boost.Asio / Beast, gRPC, protobuf |
 | Data | Redis, MySQL |
 | System | Linux, TCP/IP, epoll |
 | Build | CMake (backend), qmake (client), shell scripts |
@@ -39,12 +40,12 @@
 ```
           Client (Qt)
           │       │
-     HTTP │       │ TCP long connection
+     HTTP │       │ WebSocket
     (8080)│       │ (8090)
           ▼       ▼
    ┌──────────┐  ┌───────────────────────┐
    │GateServer│  │      ChatServer       │
-   │HTTP edge │  │ TCP 8090 / gRPC 50055 │
+   │HTTP edge │  │ WS 8090 / gRPC 50055  │
    └────┬─────┘  └────────┬──────────────┘
         │ gRPC            │ gRPC 50056 (node-to-node)
    ┌────▼───────┐   ┌─────▼──────┐
@@ -62,7 +63,7 @@
 | GateServer | HTTP | 8080 | `GateServer/config.ini` |
 | VerifyServer | gRPC | 50052 | `VerifyServer/config.json` |
 | StatusServer | gRPC | 50053 | `StatusServer/config.ini` |
-| ChatServer | TCP | 8090 | `ChatServer/config.ini` |
+| ChatServer | WebSocket | 8090 | `ChatServer/config.ini` |
 | ChatServer | gRPC | 50055 | same |
 | ChatServer2 (peer) | gRPC | 50056 | `run/chatserver2/config.ini` |
 | MySQL | TCP | 3306 | per-service config |
@@ -72,13 +73,13 @@
 
 ```
 WeChat/
-├── ChatClient/          Qt client (UI / bubble widgets / TCP+HTTP network / resources)
+├── ChatClient/          Qt client (UI / bubble widgets / WebSocket+HTTP network / resources)
 │   ├── third_party/ElaWidgetTools/   Fluent widget toolkit, compiled in as sources
 │   └── tests/           Client unit tests (qmake project, one test binary)
 ├── GateServer/          HTTP gateway on Drogon: register / login / password reset
 ├── StatusServer/        Status and scheduling: token issuance, load-balanced ChatServer pick
 ├── VerifyServer/        Node.js email verification-code service
-├── ChatServer/          Long-connection and messaging service (TCP + gRPC + Redis / MySQL)
+├── ChatServer/          Long-connection and messaging service (WebSocket + gRPC + Redis / MySQL)
 ├── docs/diagrams.md     Architecture and flow diagrams (Mermaid)
 ├── run/chatserver2/     A second ChatServer node, used to exercise cross-node logic
 ├── scripts/             Start/stop scripts and end-to-end scripts

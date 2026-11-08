@@ -77,6 +77,7 @@ target_include_directories(test_chat_service PRIVATE
 target_link_libraries(test_chat_service PRIVATE
   GTest::gtest
   GTest::gtest_main
+  Drogon::Drogon
   ${COMMON_LIBS}
 )
 

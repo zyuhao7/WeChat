@@ -1,34 +1,31 @@
 #pragma once
-#include <boost/asio.hpp>
+#include "Singleton.h"
 #include "CSession.h"
-#include <memory.h>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
-#include <boost/asio/steady_timer.hpp>
 using namespace std;
-using boost::asio::ip::tcp;
 
-class CServer : public std::enable_shared_from_this<CServer>
+class CServer : public Singleton<CServer>
 {
+    friend class Singleton<CServer>;
+
 public:
-    CServer(boost::asio::io_context& io_context, short port);
     ~CServer();
-    void ClearSession(std::string session_id);
+    void ClearSession(const std::string& session_id);
+    void AddSession(const std::shared_ptr<CSession>& session);
 
     // uid session
     shared_ptr<CSession> GetSession(std::string);
     bool CheckValid(std::string);
-    void on_timer(const boost::system::error_code& ec);
     void StartTimer();
     void StopTimer();
 
 private:
-    void HandleAccept(shared_ptr<CSession>, const boost::system::error_code& error);
-    void StartAccept();
-    boost::asio::io_context& _io_context;
-    short _port;
-    tcp::acceptor _acceptor;
+    CServer();
+    void on_timer();
     std::map<std::string, shared_ptr<CSession>> _sessions;
     std::mutex _mutex;
-    boost::asio::steady_timer _timer;
+    uint64_t _timer_id = 0;
 };

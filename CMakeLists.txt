@@ -94,8 +94,9 @@ foreach(svc GateServer StatusServer ChatServer)
   )
   target_link_libraries(${svc} PRIVATE ${COMMON_LIBS})
 
-  # GateServer's HTTP layer is Drogon; the other services keep their custom Asio TCP stack.
-  if(svc STREQUAL "GateServer")
+  # GateServer terminates HTTP and ChatServer terminates WebSocket on Drogon; StatusServer
+  # keeps its custom Asio stack.
+  if(svc STREQUAL "GateServer" OR svc STREQUAL "ChatServer")
     target_link_libraries(${svc} PRIVATE Drogon::Drogon)
   endif()
 endforeach()

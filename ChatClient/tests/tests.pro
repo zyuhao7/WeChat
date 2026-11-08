@@ -2,7 +2,7 @@
 #   cd ChatClient && mkdir -p build && cd build
 #   qmake6 ../ChatClient.pro && make -j4
 #   QT_QPA_PLATFORM=offscreen ./tests/client_tests
-QT += core gui widgets network testlib
+QT += core gui widgets network websockets testlib
 
 CONFIG += c++17 testcase
 CONFIG -= app_bundle
