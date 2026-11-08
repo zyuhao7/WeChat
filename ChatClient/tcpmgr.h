@@ -1,6 +1,6 @@
 #ifndef TCPMGR_H
 #define TCPMGR_H
-#include <QTcpSocket>
+#include <QWebSocket>
 #include <QTimer>
 #include <functional>
 #include <QObject>
@@ -52,7 +52,7 @@ private:
     void ScheduleReconnect();
     void SendChatLogin();
 
-    QTcpSocket _socket;
+    QWebSocket _socket;
     QString _host;
     uint16_t _port;
     QByteArray _buffer;

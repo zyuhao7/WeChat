@@ -19,7 +19,7 @@ flowchart TB
     subgraph Status["StatusServer · C++ :50053"]
         S["选服 + token 发号"]
     end
-    subgraph Chat1["ChatServer 1 · TCP :8090 / gRPC :50055"]
+    subgraph Chat1["ChatServer 1 · WebSocket :8090 / gRPC :50055"]
         CS1["CSession + LogicSystem + UserMgr"]
     end
     subgraph Chat2["ChatServer 2 · 对等节点 :50056"]
@@ -29,7 +29,7 @@ flowchart TB
     MySQL[("MySQL<br/>用户 · 好友 · 聊天记录")]
 
     Client -->|HTTP| Drogon
-    Client -->|TCP 长连接| CS1
+    Client -->|WebSocket 长连接| CS1
     Logic -->|gRPC| V
     Logic -->|gRPC| S
     Logic --> MySQL
@@ -159,7 +159,7 @@ sequenceDiagram
     S-->>G: host + port + token
     G-->>C: {error, uid, token, host, port}
 
-    C->>CS: TCP 连接 8090，MSG_CHAT_LOGIN (1005) {uid, token}
+    C->>CS: WebSocket 连接 /chat，MSG_CHAT_LOGIN (1005) {uid, token}
     CS->>R: GET utoken_{uid}
     R-->>CS: token
     alt token 不匹配
@@ -219,7 +219,7 @@ flowchart TB
         direction TB
         L1["Client POST /user_login"] --> L2["GateServer CheckPwd"]
         L2 --> L3["StatusServer 选服<br/>SETEX utoken_{uid} 600"]
-        L3 --> L4["Client TCP 1005 {uid, token}"]
+        L3 --> L4["Client WebSocket /chat · 1005 {uid, token}"]
         L4 --> L5["ChatServer GET utoken_{uid} 校验"]
         L5 --> L6["SET uip_{uid} · HINCR logincount"]
         L6 --> L7["1006 登录成功"]
@@ -247,7 +247,7 @@ flowchart TB
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Authenticating: TCP 连接 8090
+    [*] --> Authenticating: WebSocket 连接 /chat
     Authenticating --> Online: 1005 且 utoken_{uid} 匹配
     Authenticating --> Closed: token 不匹配 / 解析失败
     Online --> Online: 1023 心跳 · 收发消息
@@ -321,21 +321,20 @@ sequenceDiagram
     Note over SA: 一帧一个分片，服务端无状态转发；对端暂时离线（同服会话消失或跨服节点不可达，服务端统一回 1011）时发送端保留未确认分片并在 60s 内重试，同一客户端会话内连接恢复后从最低未确认分片续传
 ```
 
-## 14. 客户端 TCP 帧与粘包处理
+## 14. 客户端 WebSocket 帧与消息边界
 
 ```mermaid
 flowchart TB
-    Send["发送<br/>msg_id (quint16 BE) + len (quint16 BE) + JSON body"] --> Socket["QTcpSocket"]
-    Socket --> Buf["_buffer.append(readAll())"]
-    Buf --> Enough{"_buffer ≥ 4 字节?"}
-    Enough -->|否| Wait["等待更多数据"]
-    Enough -->|是| Header["解析 msg_id + len<br/>移除前 4 字节"]
-    Header --> Body{"_buffer ≥ len?"}
-    Body -->|否| Pending["_b_recv_pending = true<br/>等待下一批"]
-    Body -->|是| Consume["取 len 字节作为包体<br/>_buffer 前移"]
-    Consume --> Handle["HandleMsg(msg_id, body)"]
-    Handle --> Buf
+    Send["发送<br/>msg_id (quint16 BE) + len (quint16 BE) + JSON body"] --> WS["QWebSocket::sendBinaryMessage"]
+    WS --> Recv["服务端 handleNewMessage<br/>一条 Binary 消息 = 一个业务帧"]
+    Recv --> Parse["解析 msg_id + len<br/>校验 4 + len == 消息长度"]
+    Parse --> Handle["HandleMsg(msg_id, body)"]
+    Server["服务端 CSession::Send"] --> Frame["组 4 字节头 + body"]
+    Frame --> BWS["WebSocketConnection::send(Binary)"]
+    BWS --> ClientRecv["客户端 binaryMessageReceived<br/>直接按帧解析，无需粘包缓存"]
 ```
+
+WebSocket 协议自带消息分帧：一条 Binary 消息即一个业务帧，内部仍为 4 字节头 + JSON body。客户端不再需要 `_b_recv_pending` 半包状态；保留的解析循环只为兼容一条消息内出现多帧的情况。
 
 ---
 
@@ -352,4 +351,4 @@ flowchart TB
 | `ChatServer/AddFriend.drawio` | §8 加好友与通过验证 |
 | `ChatServer/LoginAndAddFriend.drawio` | §9 登录 + 加好友全景 |
 
-新增图：§10 会话生命周期、§11 分布式锁、§12 聊天记录分页、§13 文件分片转发、§14 客户端 TCP 帧与粘包处理。
+新增图：§10 会话生命周期、§11 分布式锁、§12 聊天记录分页、§13 文件分片转发、§14 客户端 WebSocket 帧与消息边界。

@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <boost/asio.hpp>
-
 #include "CSession.h"
 #include "ChatServiceImpl.h"
 #include "UserMgr.h"
@@ -34,9 +32,9 @@ namespace
 // dereference the CServer. They also all return before RedisMgr::Del, so the suite stays
 // runnable without a live Redis — the branch that does erase (matching session id) is the
 // one that talks to Redis, and is deliberately left out.
-std::shared_ptr<CSession> MakeSession(boost::asio::io_context& ioc)
+std::shared_ptr<CSession> MakeSession()
 {
-    return std::make_shared<CSession>(ioc, nullptr);
+    return std::make_shared<CSession>(nullptr);
 }
 
 } // namespace
@@ -48,8 +46,7 @@ TEST(ChatUserMgr, LookupAnswersNullForAnUnknownUid)
 
 TEST(ChatUserMgr, StoresAndReturnsTheSessionBoundToAUid)
 {
-    boost::asio::io_context ioc;
-    auto session = MakeSession(ioc);
+    auto session = MakeSession();
 
     UserMgr::GetInstance()->SetUserSession(9002, session);
 
@@ -60,8 +57,7 @@ TEST(ChatUserMgr, StoresAndReturnsTheSessionBoundToAUid)
 // the stored session id and must leave the current mapping in place.
 TEST(ChatUserMgr, RemovalFromAStaleSessionKeepsTheCurrentMapping)
 {
-    boost::asio::io_context ioc;
-    auto session = MakeSession(ioc);
+    auto session = MakeSession();
     UserMgr::GetInstance()->SetUserSession(9003, session);
 
     UserMgr::GetInstance()->RmvUserSession(9003, session->GetSessionId() + "-stale");

@@ -26,7 +26,7 @@ flowchart TB
     subgraph Status["StatusServer · C++ :50053"]
         S["server selection + token issue"]
     end
-    subgraph Chat1["ChatServer 1 · TCP :8090 / gRPC :50055"]
+    subgraph Chat1["ChatServer 1 · WebSocket :8090 / gRPC :50055"]
         CS1["CSession + LogicSystem + UserMgr"]
     end
     subgraph Chat2["ChatServer 2 · peer node :50056"]
@@ -36,7 +36,7 @@ flowchart TB
     MySQL[("MySQL<br/>users · friends · history")]
 
     Client -->|HTTP| Drogon
-    Client -->|TCP long-lived| CS1
+    Client -->|WebSocket long-lived| CS1
     Logic -->|gRPC| V
     Logic -->|gRPC| S
     Logic --> MySQL
@@ -54,7 +54,7 @@ flowchart TB
 
 - **Access vs. business separation**: GateServer only does HTTP ingress and stateless business
   (register / login auth); it holds no long connections. ChatServer owns the high-concurrency
-  TCP long connections and message routing.
+  WebSocket long connections and message routing.
 - **State centralized, services stateless**: login state (token, uid→server map, uid→session map)
   lives entirely in Redis, so any ChatServer can locate a user's node through Redis.
 - **gRPC for service-to-service calls**: C++ services communicate over protobuf + gRPC; message
@@ -69,8 +69,8 @@ flowchart TB
 | Layer | Technology |
 |-------|------------|
 | Client UI | C++, Qt Widgets, QSS, QPainter, custom bubble widgets |
-| Client network | QtNetwork (QNetworkAccessManager for HTTP, QTcpSocket for long conn) |
-| Server network | Drogon (HTTP), Boost.Asio / Beast (TCP), epoll |
+| Client network | QtNetwork (QNetworkAccessManager for HTTP, QWebSocket for long conn) |
+| Server network | Drogon (HTTP / WebSocket), Boost.Asio / Beast (StatusServer), epoll |
 | Inter-service | gRPC + Protocol Buffers |
 | Serialization | JSON (client↔ChatServer, inside GateServer), protobuf (between services) |
 | Cache / storage | Redis (hiredis / ioredis), MySQL (MySQL Connector/C++) |
@@ -202,7 +202,7 @@ sequenceDiagram
 
 ### 3.4 ChatServer — long connections & messaging (C++, core)
 
-**Role**: carries client TCP long connections; handles login, friend requests, message send/receive
+**Role**: carries client WebSocket long connections; handles login, friend requests, message send/receive
 and heartbeat; cross-node messages are forwarded over gRPC.
 
 **Entry**: `ChatServer/ChatServer.cpp:78`
@@ -210,21 +210,23 @@ and heartbeat; cross-node messages are forwarded over gRPC.
 1. `ConfigMgr::Inst()` reads `[SelfServer]` (Name/Host/Port/RPCPort);
 2. `RedisMgr` initializes and sets its own online count `logincount[Name]` to 0, cleaned up on exit
    via `Defer`;
-3. start `CServer` (TCP, default 8090) and the heartbeat sweep timer;
-4. start the gRPC server (`ChatServiceImpl`, default 50055) on a separate thread;
-5. `LogicSystem` binds `CServer` and enters `io_context.run()`.
+3. start the gRPC server (`ChatServiceImpl`, default 50055) on a separate thread;
+4. `LogicSystem` binds `CServer`; Drogon listens for WebSocket on 8090 at `/chat` and the heartbeat
+   sweep starts from `registerBeginningAdvice`;
+5. `drogon::app().run()`; SIGINT/SIGTERM are handled by Drogon, then the timer is stopped and gRPC
+   is shut down.
 
 **Key classes**
 
 | Class | File | Purpose |
 |-------|------|---------|
-| `CServer` | CServer.cpp/h | TCP acceptor, manages `_sessions` (session_id→session), 60s heartbeat sweep |
-| `CSession` | CSession.cpp/h | one connection: async send/recv, frame parsing, send queue, heartbeat ts, cleanup |
+| `CServer` | CServer.cpp/h | singleton session table, manages `_sessions` (session_id→session), 60s Drogon timer heartbeat sweep |
+| `ChatWebSocketController` | ChatWebSocketController.cpp/h | `/chat` WebSocket entry: connect, parse Binary frames, cleanup on close |
+| `CSession` | CSession.cpp/h | one connection: frame send, heartbeat ts, cleanup; holds the connection as a weak_ptr |
 | `LogicSystem` | LogicSystem.cpp/h | single-threaded message consume queue + msg-id → callback dispatch; business serialized under a lock |
 | `UserMgr` | UserMgr.cpp/h | singleton, `uid → session` map for cross-session push |
 | `ChatServiceImpl` | ChatServiceImpl.cpp/h | gRPC server: cross-node notify add-friend / auth / text msg / kick |
 | `ChatGrpcClient` | ChatGrpcClient.cpp/h | gRPC client, maintains a stub pool keyed by target address |
-| `AsioIOServicePool` | AsioIOServicePool.cpp/h | `io_context` thread pool, round-robin assignment |
 | `RedisMgr` | RedisMgr.cpp/h | hiredis pool + 60s PING keepalive + distributed lock |
 | `MysqlMgr` / `MysqlDao` | MysqlMgr/MysqlDao | MySQL pool (60s `SELECT 1` keepalive) + user/friend/chat-history DAO |
 | `DistLock` | DistLock.cpp/h | Redis-based distributed lock (setnx + expire + unique token) |
@@ -281,9 +283,12 @@ flowchart LR
 - **HTTP (`httpmgr.cpp`)**: `QNetworkAccessManager` async JSON POST; emits `sig_http_finish`, routed
   by module to register/reset/login signals. Endpoints: `/get_verify_code`, `/user_register`,
   `/reset_pwd`, `/user_login`.
-- **TCP long conn (`tcpmgr.cpp`)**:
-  - **Frame**: 4-byte header = 2-byte msg id + 2-byte length (big-endian), followed by a JSON body;
-    sent/received with `QDataStream`, partial packets buffered in `_b_recv_pending`.
+- **WebSocket long conn (`tcpmgr.cpp`)**:
+  - **Connection**: `QWebSocket` opens `ws://{host}:{port}/chat`; login and business messages use
+    Binary messages.
+  - **Frame**: one WebSocket Binary message carries one business frame = 2-byte msg id + 2-byte
+    length (big-endian) + JSON body. WebSocket preserves message boundaries, so the client needs no
+    packet-reassembly buffer (the retained `_buffer` loop is compatibility only).
   - **Dispatch**: `_handlers` maps msg id → slot (`HandleMsg`).
   - **Heartbeat**: `ChatDialog` sends `ID_HEART_BEAT_REQ` every 10s.
   - **Reconnect**: an interrupted logged-in connection retries with exponential backoff
@@ -303,7 +308,7 @@ plain data structs: `SearchInfo`, `AddFriendApply`, `ApplyInfo`, `AuthInfo`, `Fr
 
 | Class | Purpose |
 |-------|---------|
-| `LoginDialog` | login form; triggers TCP connect on success |
+| `LoginDialog` | login form; triggers WebSocket connect on success |
 | `RegistDialog` | email-code registration (with countdown) |
 | `ResetDialog` | password reset via code |
 | `ChatDialog` | IM shell hosting chat/contacts/search/heartbeat |
@@ -353,7 +358,10 @@ post-link steps on Windows.
 
 ## 5. Protocols
 
-### 5.1 Client ↔ ChatServer (custom TCP frame)
+### 5.1 Client ↔ ChatServer (WebSocket Binary frame)
+
+The client connects to `ws://{host}:{port}/chat`, and every Binary message carries one business
+frame:
 
 ```
 ┌────────────┬────────────┬───────────────────────────┐
@@ -362,7 +370,9 @@ post-link steps on Windows.
         big-endian (network order), body max 2*1024 bytes
 ```
 
-Send queue cap `MAX_SENDQUE = 1000`, receive queue cap `MAX_RECVQUE = 10000`.
+WebSocket itself provides message framing, so both sides treat one message as exactly one business
+frame and no stream reassembly is needed. Receive queue cap `MAX_RECVQUE = 10000`; sends are queued
+by Drogon internally and no longer have a fixed application-level queue cap.
 
 ### 5.2 Service-to-service (gRPC / protobuf)
 
@@ -464,7 +474,7 @@ sequenceDiagram
     S-->>G: host + port + token
     G-->>C: {error, uid, token, host, port}
 
-    C->>CS: TCP connect 8090, MSG_CHAT_LOGIN (1005) {uid, token}
+    C->>CS: WebSocket connect /chat, MSG_CHAT_LOGIN (1005) {uid, token}
     CS->>R: GET utoken_{uid}
     R-->>CS: token
     alt token mismatch
@@ -569,7 +579,8 @@ sequenceDiagram
 
 ## 7. Concurrency Model Summary
 
-- **Ingress**: `AsioIOServicePool` multiple `io_context` threads for socket I/O; single-threaded acceptor.
+- **Ingress**: Drogon's multi-loop event framework handles WebSocket I/O; each connection is
+  owned by one IO thread, and `ChatWebSocketController` creates a `CSession` per connection.
 - **Business**: `LogicSystem` consumes the message queue on a single worker thread, serializing
   business logic naturally and avoiding heavy locking.
 - **Cross-node**: gRPC thread pool + stub connection pool.
@@ -610,7 +621,7 @@ Durable writes live in MySQL; Redis holds only sessions and routing (`utoken_`, 
 | GateServer | HTTP | 8080 | `GateServer/config.ini` |
 | VerifyServer | gRPC | 50052 | `VerifyServer/config.json` |
 | StatusServer | gRPC | 50053 | `StatusServer/config.ini` |
-| ChatServer | TCP | 8090 | `ChatServer/config.ini` |
+| ChatServer | WebSocket | 8090 | `ChatServer/config.ini` |
 | ChatServer | gRPC | 50055 | same |
 | ChatServer2 (peer) | gRPC | 50056 | same |
 | MySQL | TCP | 3306 | each service config |
@@ -709,7 +720,7 @@ directory**, so launch from inside the service directory:
 
 ```bash
 (cd StatusServer && ../build/StatusServer)     # gRPC 50053
-(cd ChatServer   && ../build/ChatServer)       # TCP 8090 + gRPC 50055
+(cd ChatServer   && ../build/ChatServer)       # WebSocket 8090 + gRPC 50055
 (cd GateServer   && ../build/GateServer)       # HTTP 8080
 ```
 
@@ -770,11 +781,11 @@ proving the GateServer → MySQL → StatusServer(gRPC) → Redis chain works.
 
 ```
 WeChat/
-├── ChatClient/      Qt client (UI / bubble widgets / TCP+HTTP network / style resources)
+├── ChatClient/      Qt client (UI / bubble widgets / WebSocket+HTTP network / style resources)
 ├── GateServer/      HTTP gateway (register/login/pwd, Boost.Beast)
 ├── StatusServer/    status & scheduling (token issuance, load-balanced selection)
 ├── VerifyServer/    Node.js email verify-code service
-├── ChatServer/      long-connection & messaging service (TCP + gRPC + Redis/MySQL)
+├── ChatServer/      long-connection & messaging service (WebSocket + gRPC + Redis/MySQL)
 ├── sql/db01.sql     MySQL schema + reg_user stored procedure
 ├── CMakeLists.txt   backend build script (three C++ services)
 ├── README.md
@@ -849,12 +860,13 @@ scripts/mock_accounts.sh [count]     # default 5, creates mock1..mock5
 
 ### 13.2 End-to-end verification
 
-`scripts/tcp_e2e.py` (`uv run scripts/tcp_e2e.py`) drives the full protocol over raw TCP; requires the
-stack running and mock accounts seeded:
+`scripts/tcp_e2e.py` (`uv run scripts/tcp_e2e.py`) drives the full protocol with a built-in minimal
+RFC6455 client; requires the stack running and mock accounts seeded
+(`scripts/mock_accounts.sh`).
 
 | Step | Message ID | Assertion |
 |------|-----------|-----------|
-| TCP login | 1005/1006 | `error=0`, returned `name` correct |
+| WebSocket login | 1005/1006 | `error=0`, returned `name` correct |
 | Search user by name | 1007/1008 | peer uid + name matched |
 | Add-friend apply | 1009/1010 + notify 1011 | applicant `error=0`; peer gets `applyuid` |
 | Friend auth | 1013/1014 + notify 1015 | approver `error=0`; applicant gets `fromuid` |

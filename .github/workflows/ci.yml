@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev
+            qt6-base-dev qt6-base-dev-tools qt6-websockets-dev libgl1-mesa-dev
 
       - name: Build client and tests
         run: |

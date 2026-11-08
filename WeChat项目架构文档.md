@@ -21,7 +21,7 @@ flowchart TB
     subgraph Status["StatusServer · C++ :50053"]
         S["选服 + token 发号"]
     end
-    subgraph Chat1["ChatServer 1 · TCP :8090 / gRPC :50055"]
+    subgraph Chat1["ChatServer 1 · WebSocket :8090 / gRPC :50055"]
         CS1["CSession + LogicSystem + UserMgr"]
     end
     subgraph Chat2["ChatServer 2 · 对等节点 :50056"]
@@ -31,7 +31,7 @@ flowchart TB
     MySQL[("MySQL<br/>用户 · 好友 · 聊天记录")]
 
     Client -->|HTTP| Drogon
-    Client -->|TCP 长连接| CS1
+    Client -->|WebSocket 长连接| CS1
     Logic -->|gRPC| V
     Logic -->|gRPC| S
     Logic --> MySQL
@@ -47,7 +47,7 @@ flowchart TB
 
 **核心设计思想：**
 
-- **接入与业务分离**：GateServer 只做 HTTP 接入和无状态业务（注册/登录鉴权），不持有长连接；ChatServer 专职处理高并发 TCP 长连接与消息路由。
+- **接入与业务分离**：GateServer 只做 HTTP 接入和无状态业务（注册/登录鉴权），不持有长连接；ChatServer 专职处理高并发 WebSocket 长连接与消息路由。
 - **状态集中、服务无状态**：登录态（token、uid→server 映射、uid→session 映射）全部放 Redis，任意 ChatServer 均可通过 Redis 定位用户所在节点。
 - **gRPC 做服务间通信**：C++ 服务间用 protobuf + gRPC；跨 ChatServer 的消息投递也走 gRPC，实现水平扩展。
 - **连接池化**：Redis、MySQL、gRPC Stub 均实现连接池 + 后台保活线程，避免频繁建连。
@@ -59,8 +59,8 @@ flowchart TB
 | 层次 | 技术 |
 |------|------|
 | 客户端 UI | C++、Qt Widgets、QSS、QPainter、自定义气泡控件 |
-| 客户端网络 | QtNetwork（QNetworkAccessManager 做 HTTP，QTcpSocket 做长连接） |
-| 服务端网络 | Drogon（HTTP）、Boost.Asio / Beast（TCP）、epoll |
+| 客户端网络 | QtNetwork（QNetworkAccessManager 做 HTTP，QWebSocket 做长连接） |
+| 服务端网络 | Drogon（HTTP / WebSocket）、Boost.Asio / Beast（StatusServer）、epoll |
 | 服务间通信 | gRPC + Protocol Buffers |
 | 数据序列化 | JSON（客户端↔ChatServer、GateServer 内部）、protobuf（服务间） |
 | 缓存/存储 | Redis（hiredis / ioredis）、MySQL（MySQL Connector/C++） |
@@ -173,27 +173,27 @@ sequenceDiagram
 
 ### 3.4 ChatServer — 长连接与消息服务（C++，核心）
 
-**职责**：承载客户端 TCP 长连接，处理登录、好友申请、消息收发与心跳，跨节点消息经 gRPC 转发。
+**职责**：承载客户端 WebSocket 长连接，处理登录、好友申请、消息收发与心跳，跨节点消息经 gRPC 转发。
 
 **入口**：`ChatServer/ChatServer.cpp:78`
 
 1. `ConfigMgr::Inst()` 读取 `[SelfServer]`（Name/Host/Port/RPCPort）；
 2. `RedisMgr` 初始化并把自己的在线数 `logincount[Name]` 置 0，退出时用 `Defer` 清理；
-3. 启动 `CServer`（TCP，默认 8090）并开启心跳巡检定时器；
-4. 启动 gRPC 服务端（`ChatServiceImpl`，默认 50055）于独立线程；
-5. `LogicSystem` 绑定 `CServer`，进入 `io_context.run()`。
+3. gRPC 服务端（`ChatServiceImpl`，默认 50055）于独立线程启动；
+4. `LogicSystem` 绑定 `CServer`，Drogon 在 8090 监听 `/chat`，`registerBeginningAdvice` 中启动心跳巡检；
+5. `drogon::app().run()`，SIGINT/SIGTERM 由 Drogon 处理，返回后停表并关闭 gRPC。
 
 **关键类：**
 
 | 类 | 文件 | 作用 |
 |----|------|------|
-| `CServer` | CServer.cpp/h | TCP acceptor，管理 `_sessions`（session_id→session），60 秒定时巡检心跳过期 |
-| `CSession` | CSession.cpp/h | 单条连接：异步收发、消息帧解析、发送队列、心跳时间戳、异常会话清理 |
+| `CServer` | CServer.cpp/h | 单例会话表，管理 `_sessions`（session_id→session），60 秒 Drogon 定时器巡检心跳过期 |
+| `ChatWebSocketController` | ChatWebSocketController.cpp/h | `/chat` 的 WebSocket 入口：建连、解析 Binary 帧、关闭清理 |
+| `CSession` | CSession.cpp/h | 单条连接：组帧发送、心跳时间戳、异常会话清理；以 weak_ptr 持有连接 |
 | `LogicSystem` | LogicSystem.cpp/h | 单线程消息消费队列 + 消息 ID → 回调分发；所有业务处理加锁串行化 |
 | `UserMgr` | UserMgr.cpp/h | 单例，`uid → session` 映射，供跨会话推送 |
 | `ChatServiceImpl` | ChatServiceImpl.cpp/h | gRPC 服务端：跨节点通知加好友/认证/文本消息/踢人 |
 | `ChatGrpcClient` | ChatGrpcClient.cpp/h | gRPC 客户端，按目标服务器地址维护 Stub 连接池 |
-| `AsioIOServicePool` | AsioIOServicePool.cpp/h | `io_context` 线程池，连接轮询分配 |
 | `RedisMgr` | RedisMgr.cpp/h | hiredis 连接池 + 60 秒 PING 保活 + 分布式锁 |
 | `MysqlMgr` / `MysqlDao` | MysqlMgr/MysqlDao | MySQL 连接池（60 秒 `SELECT 1` 保活）+ 用户/好友/聊天记录 DAO |
 | `DistLock` | DistLock.cpp/h | 基于 Redis 的分布式锁（setnx + 过期 + 唯一标识） |
@@ -241,8 +241,9 @@ flowchart LR
 ### 4.2 网络层
 
 - **HTTP（`httpmgr.cpp`）**：`QNetworkAccessManager` 异步 POST JSON，完成后发 `sig_http_finish`，按模块细分路由到注册/重置/登录信号。请求地址：`/get_verify_code`、`/user_register`、`/reset_pwd`、`/user_login`。
-- **TCP 长连接（`tcpmgr.cpp`）**：
-  - **帧格式**：4 字节头 = 2 字节消息 ID + 2 字节长度（大端），后接 JSON body；用 `QDataStream` 收发，半包用 `_b_recv_pending` 缓存。
+- **WebSocket 长连接（`tcpmgr.cpp`）**：
+  - **连接**：`QWebSocket` 打开 `ws://{host}:{port}/chat`；登录、业务消息均走 Binary 消息。
+  - **帧格式**：一条 WebSocket Binary 消息承载一个业务帧 = 2 字节消息 ID + 2 字节长度（大端）+ JSON body；WebSocket 自身保证消息边界，客户端不再需要粘包缓冲（保留的 `_buffer` 解析循环仅作兼容）。
   - **分发**：`_handlers` 按消息 ID 映射到槽函数（`HandleMsg`）。
   - **心跳**：由 `ChatDialog` 每 10 秒发 `ID_HEART_BEAT_REQ`。
   - **断线重连**：已登录连接意外断开后按 1s / 2s / 4s … 指数退避重试，最多 8 次（单次上限 30s）；重连期间保留会话并拦截发送，成功后静默恢复；被顶号或 token 失效则停止重连并回登录页。
@@ -256,7 +257,7 @@ flowchart LR
 
 | 类 | 作用 |
 |----|------|
-| `LoginDialog` | 登录表单，登录成功后触发 TCP 连接 |
+| `LoginDialog` | 登录表单，登录成功后触发 WebSocket 连接 |
 | `RegistDialog` | 邮箱验证码注册（带倒计时） |
 | `ResetDialog` | 验证码重置密码 |
 | `ChatDialog` | IM 主界面外壳，承载聊天/联系人/搜索/心跳 |
@@ -305,7 +306,9 @@ flowchart TB
 
 ## 5. 通信协议
 
-### 5.1 客户端 ↔ ChatServer（自定义 TCP 帧）
+### 5.1 客户端 ↔ ChatServer（WebSocket Binary 帧）
+
+客户端连接 `ws://{host}:{port}/chat`，每条 Binary 消息携带一个业务帧：
 
 ```
 ┌────────────┬────────────┬───────────────────────────┐
@@ -314,7 +317,7 @@ flowchart TB
         大端序（network byte order），body 最大 2*1024 字节
 ```
 
-发送队列上限 `MAX_SENDQUE = 1000`，接收队列上限 `MAX_RECVQUE = 10000`。
+WebSocket 协议本身提供消息分帧，服务端与客户端都按“一条消息 = 一个业务帧”处理，无需再做粘包/半包缓存。接收队列上限 `MAX_RECVQUE = 10000`；发送侧由 Drogon 内部排队，没有应用层固定队列上限。
 
 ### 5.2 服务间（gRPC / protobuf）
 
@@ -413,7 +416,7 @@ sequenceDiagram
     S-->>G: host + port + token
     G-->>C: {error, uid, token, host, port}
 
-    C->>CS: TCP 连接 8090，MSG_CHAT_LOGIN (1005) {uid, token}
+    C->>CS: WebSocket 连接 /chat，MSG_CHAT_LOGIN (1005) {uid, token}
     CS->>R: GET utoken_{uid}
     R-->>CS: token
     alt token 不匹配
@@ -518,7 +521,7 @@ sequenceDiagram
 
 ## 7. 并发模型小结
 
-- **接入层**：`AsioIOServicePool` 多 `io_context` 线程处理 socket 读写；acceptor 单线程。
+- **接入层**：Drogon 多 IO 线程事件循环处理 WebSocket 读写；每条连接归属固定线程，`ChatWebSocketController` 为连接创建 `CSession`。
 - **业务层**：`LogicSystem` 单工作线程消费消息队列，天然把并发业务串行化，避免大量加锁。
 - **跨服**：gRPC 线程池 + Stub 连接池。
 - **共享状态**：`UserMgr`、`CServer::_sessions` 均加锁；跨机状态收敛到 Redis，并用分布式锁保证顶号/清理的一致性。
@@ -543,7 +546,7 @@ sequenceDiagram
 | GateServer | HTTP | 8080 | `GateServer/config.ini` |
 | VerifyServer | gRPC | 50052 | `VerifyServer/config.json` |
 | StatusServer | gRPC | 50053 | `StatusServer/config.ini` |
-| ChatServer | TCP | 8090 | `ChatServer/config.ini` |
+| ChatServer | WebSocket | 8090 | `ChatServer/config.ini` |
 | ChatServer | gRPC | 50055 | 同上 |
 | ChatServer2 (peer) | gRPC | 50056 | 同上 |
 | MySQL | TCP | 3306 | 各服务 config |
@@ -639,7 +642,7 @@ redis-server --port 6380 --requirepass 123456
 
 ```bash
 (cd StatusServer && ../build/StatusServer)     # gRPC 50053
-(cd ChatServer   && ../build/ChatServer)       # TCP 8090 + gRPC 50055
+(cd ChatServer   && ../build/ChatServer)       # WebSocket 8090 + gRPC 50055
 (cd GateServer   && ../build/GateServer)       # HTTP 8080
 ```
 
@@ -692,11 +695,11 @@ curl -X POST http://127.0.0.1:8080/user_login -H 'Content-Type: application/json
 
 ```
 WeChat/
-├── ChatClient/      Qt 客户端（UI / 气泡控件 / TCP与HTTP 网络 / 样式资源）
+├── ChatClient/      Qt 客户端（UI / 气泡控件 / WebSocket与HTTP 网络 / 样式资源）
 ├── GateServer/      HTTP 网关（注册/登录/改密，Boost.Beast）
 ├── StatusServer/    状态与调度（token 发号、负载均衡选点）
 ├── VerifyServer/    Node.js 邮件验证码服务
-├── ChatServer/      长连接与消息服务（TCP + gRPC + Redis/MySQL）
+├── ChatServer/      长连接与消息服务（WebSocket + gRPC + Redis/MySQL）
 ├── CMakeLists.txt   后端构建脚本（三个 C++ 服务）
 ├── README.md
 ├── WeChat项目架构文档.md（中文版，本文档）
@@ -759,11 +762,11 @@ scripts/mock_accounts.sh [count]     # 默认 5，生成 mock1..mock5
 
 ### 13.2 端到端功能验证
 
-`scripts/tcp_e2e.py`（`uv run scripts/tcp_e2e.py`）用裸 TCP 走完整协议，要求服务已启动 + mock 账户已建：
+`scripts/tcp_e2e.py`（`uv run scripts/tcp_e2e.py`）用内置最小 RFC6455 客户端走完整协议，要求服务已启动 + mock 账户已建：
 
 | 步骤 | 消息 ID | 断言 |
 |------|---------|------|
-| TCP 登录 | 1005/1006 | `error=0`，回包 `name` 正确 |
+| WebSocket 登录 | 1005/1006 | `error=0`，回包 `name` 正确 |
 | 按名搜索用户 | 1007/1008 | 命中对方 uid + name |
 | 加好友申请 | 1009/1010 + 通知 1011 | 申请方 `error=0`，对方收到 `applyuid` |
 | 好友认证 | 1013/1014 + 通知 1015 | 认证方 `error=0`，申请方收到 `fromuid` |

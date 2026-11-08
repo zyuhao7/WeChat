@@ -1,8 +1,8 @@
-﻿#include "LogicSystem.h"
-#include <csignal>
+#include "LogicSystem.h"
+#include <drogon/drogon.h>
+#include <iostream>
+#include <memory>
 #include <thread>
-#include <mutex>
-#include "AsioIOServicePool.h"
 #include "CServer.h"
 #include "ConfigMgr.h"
 #include "RedisMgr.h"
@@ -10,18 +10,14 @@
 #include "const.h"
 
 using namespace std;
-bool bstop = false;
-std::condition_variable cond_quit;
-std::mutex mutex_quit;
 
 int main()
 {
-
     auto& cfg = ConfigMgr::Inst();
     auto server_name = cfg["SelfServer"]["Name"];
     try
     {
-        auto pool = AsioIOServicePool::GetInstance();
+        auto server = CServer::GetInstance();
         // set the login count to 0
         RedisMgr::GetInstance()->HSet(LOGIN_COUNT, server_name, "0");
         Defer defer([server_name]() {
@@ -29,41 +25,40 @@ int main()
             RedisMgr::GetInstance()->Close();
         });
 
-        boost::asio::io_context io_context;
-        auto port_str = cfg["SelfServer"]["Port"];
-        auto pointer_server = std::make_shared<CServer>(io_context, atoi(port_str.c_str()));
-        pointer_server->StartTimer();
-
         // define a GrpcServer
         std::string server_address(cfg["SelfServer"]["Host"] + ":" + cfg["SelfServer"]["RPCPort"]);
         ChatServiceImpl service;
         // the kick RPC clears sessions through the server, so wire it up before serving
-        service.RegisterServer(pointer_server);
+        service.RegisterServer(server);
         grpc::ServerBuilder builder;
         // listen on the port and add the service
         builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
         builder.RegisterService(&service);
         // build and start the gRPC server
-        std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
+        std::unique_ptr<grpc::Server> grpc_server(builder.BuildAndStart());
         std::cout << "RPC Server listening on " << server_address << std::endl;
 
         // start a dedicated thread to run the grpc service
-        std::thread grpc_server_thread([&server]() {
-            server->Wait();
+        std::thread grpc_server_thread([&grpc_server]() {
+            grpc_server->Wait();
         });
 
-        boost::asio::signal_set signals(io_context, SIGINT, SIGTERM);
-        signals.async_wait([&io_context, pool, &server](auto, auto) {
-            io_context.stop();
-            pool->Stop();
-            server->Shutdown();
+        LogicSystem::GetInstance()->SetServer(server);
+
+        auto port_str = cfg["SelfServer"]["Port"];
+        const auto port = static_cast<uint16_t>(std::atoi(port_str.c_str()));
+        drogon::app().setClientMaxWebSocketMessageSize(HEAD_TOTAL_LEN + MAX_LENGTH);
+        drogon::app().addListener(cfg["SelfServer"]["Host"], port);
+        // the loop owns the timer, so start it once Drogon is running
+        drogon::app().registerBeginningAdvice([server]() {
+            server->StartTimer();
         });
+        // SIGINT/SIGTERM are handled by Drogon, which stops the loop and returns here
+        drogon::app().run();
 
-        LogicSystem::GetInstance()->SetServer(pointer_server);
-        io_context.run();
-
+        server->StopTimer();
+        grpc_server->Shutdown();
         grpc_server_thread.join();
-        pointer_server->StopTimer();
         return 0;
     }
     catch (std::exception& e)

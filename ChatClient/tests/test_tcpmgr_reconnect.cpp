@@ -3,8 +3,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSignalSpy>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include <QWebSocket>
+#include <QWebSocketServer>
 #include <QtTest>
 
 #include "tcpmgr.h"
@@ -17,17 +17,18 @@ class FakeChatServer : public QObject
     Q_OBJECT
 public:
     explicit FakeChatServer(QObject* parent = nullptr)
-        : QObject(parent)
+        : QObject(parent),
+          _server(QStringLiteral("fake-chat-server"), QWebSocketServer::NonSecureMode)
     {
-        QObject::connect(&_server, &QTcpServer::newConnection, this, [this]() {
-            while (QTcpSocket* socket = _server.nextPendingConnection())
+        QObject::connect(&_server, &QWebSocketServer::newConnection, this, [this]() {
+            while (QWebSocket* socket = _server.nextPendingConnection())
             {
                 _client = socket;
                 _buffer.clear();
-                QObject::connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-                    readFrames(socket);
+                QObject::connect(socket, &QWebSocket::binaryMessageReceived, this, [this, socket](const QByteArray& message) {
+                    readFrames(socket, message);
                 });
-                QObject::connect(socket, &QTcpSocket::disconnected, this, [this, socket]() {
+                QObject::connect(socket, &QWebSocket::disconnected, this, [this, socket]() {
                     if (_client == socket)
                         _client = nullptr;
                     socket->deleteLater();
@@ -45,7 +46,7 @@ public:
     {
         if (!_client)
             return;
-        _client->disconnectFromHost();
+        _client->close();
     }
 
     void stopListening()
@@ -57,9 +58,9 @@ public:
     void setLoginError(int error) { _login_error = error; }
 
 private:
-    void readFrames(QTcpSocket* socket)
+    void readFrames(QWebSocket* socket, const QByteArray& message)
     {
-        _buffer.append(socket->readAll());
+        _buffer.append(message);
         while (_buffer.size() >= 4)
         {
             QDataStream header(_buffer.left(4));
@@ -76,7 +77,7 @@ private:
         }
     }
 
-    void sendLoginReply(QTcpSocket* socket, const QByteArray& body)
+    void sendLoginReply(QWebSocket* socket, const QByteArray& body)
     {
         QJsonObject request = QJsonDocument::fromJson(body).object();
         QJsonObject response;
@@ -96,11 +97,11 @@ private:
         out.setByteOrder(QDataStream::BigEndian);
         out << quint16(ID_CHAT_LOGIN_RSP) << quint16(payload.size());
         frame.append(payload);
-        socket->write(frame);
+        socket->sendBinaryMessage(frame);
     }
 
-    QTcpServer _server;
-    QTcpSocket* _client = nullptr;
+    QWebSocketServer _server;
+    QWebSocket* _client = nullptr;
     QByteArray _buffer;
     int _login_error = 0;
 };
