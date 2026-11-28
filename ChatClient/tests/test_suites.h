@@ -14,3 +14,4 @@ QObject* createCropDialogHelpersTest();
 QObject* createUiWiringTest();
 QObject* createChatViewTest();
 QObject* createTcpMgrReconnectTest();
+QObject* createMediaMessageTest();

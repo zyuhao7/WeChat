@@ -4,6 +4,7 @@
 #include <json/json.h>
 #include <json/value.h>
 #include <json/reader.h>
+#include "JsonUtil.h"
 #include "RedisMgr.h"
 #include "MysqlMgr.h"
 #include "UserInfoCache.h"
@@ -119,6 +120,13 @@ Status ChatServiceImpl::NotifyTextChatMsg(::grpc::ServerContext* context,
         Json::Value element;
         element["content"] = msg.msgcontent();
         element["msgid"] = msg.msgid();
+        element["type"] = msg.msgtype().empty() ? "text" : msg.msgtype();
+        if (!msg.media_meta().empty())
+        {
+            Json::Value meta;
+            if (ParseJsonObject(msg.media_meta(), meta))
+                element["meta"] = meta;
+        }
         text_array.append(element);
     }
     rtvalue["text_array"] = text_array;
@@ -160,6 +168,8 @@ Status ChatServiceImpl::NotifyFileMsg(::grpc::ServerContext* context,
     rtvalue["index"] = request->index();
     rtvalue["total"] = request->total();
     rtvalue["data"] = request->data();
+    if (!request->kind().empty())
+        rtvalue["kind"] = request->kind();
 
     session->Send(rtvalue.toStyledString(), ID_NOTIFY_FILE_MSG_REQ);
     return Status::OK;

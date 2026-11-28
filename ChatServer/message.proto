@@ -103,6 +103,8 @@ message TextChatMsgReq {
 message TextChatData{
 	string msgid = 1;
 	string msgcontent = 2;
+	string msgtype = 3;
+	string media_meta = 4;
 }
 
 message TextChatMsgRsp {
@@ -121,6 +123,7 @@ message FileMsgReq {
 	int32 index = 6;
 	int32 total = 7;
 	string data = 8;
+	string kind = 9;
 }
 
 message FileMsgRsp {

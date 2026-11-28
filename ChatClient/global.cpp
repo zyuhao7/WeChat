@@ -2,6 +2,12 @@
 
 QString gate_url_prefix = "";
 
+QString FormatDuration(int duration_ms)
+{
+    const int total_seconds = duration_ms > 0 ? duration_ms / 1000 : 0;
+    return QStringLiteral("%1:%2").arg(total_seconds / 60).arg(total_seconds % 60, 2, 10, QChar('0'));
+}
+
 QString serverErrorText(int error)
 {
     switch (error)

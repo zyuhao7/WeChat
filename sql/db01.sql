@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS chat_message (
   from_uid   INT          NOT NULL,
   to_uid     INT          NOT NULL,
   content    TEXT         NOT NULL,
+  msg_type   VARCHAR(16)  NOT NULL DEFAULT 'text',
+  media_meta TEXT         NULL,
   created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uk_msg_id (msg_id),

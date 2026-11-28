@@ -66,7 +66,7 @@ bool MysqlMgr::GetFriendList(int self_id, std::vector<std::shared_ptr<UserInfo>>
 }
 
 bool MysqlMgr::AddChatMessages(int from_uid, int to_uid,
-                               const std::vector<std::pair<std::string, std::string>>& messages)
+                               const std::vector<ChatMessageRow>& messages)
 {
     return _dao.AddChatMessages(from_uid, to_uid, messages);
 }

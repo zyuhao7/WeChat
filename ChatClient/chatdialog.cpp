@@ -595,7 +595,19 @@ void ChatDialog::MergeChatHistory(std::shared_ptr<ChatHistoryRsp> rsp)
         if (existing != known.end())
         {
             // a message delivered live is already on screen; just learn its stored order
-            existing.value()->_seq = msg->_seq;
+            auto& target = existing.value();
+            target->_seq = msg->_seq;
+            if (IsMediaKind(msg->_msg_type))
+            {
+                if (msg->_duration_ms > 0)
+                    target->_duration_ms = msg->_duration_ms;
+                if (msg->_file_size > 0)
+                    target->_file_size = msg->_file_size;
+                if (!msg->_msg_content.isEmpty())
+                    target->_msg_content = msg->_msg_content;
+                if (page_info && _cur_chat_uid == rsp->_peer_uid)
+                    ui->chat_page->AppendChatMsg(target);
+            }
             continue;
         }
 
@@ -1043,11 +1055,84 @@ void ChatDialog::slot_item_clicked(QListWidgetItem* item)
 
 void ChatDialog::slot_text_chat_msg(std::shared_ptr<TextChatMsg> msg)
 {
+    if (!msg)
+        return;
     AppendIncomingMsgs(msg->_from_uid, msg->_chat_msgs);
+    if (msg->_from_uid != _cur_chat_uid)
+        return;
+    for (const auto& item : msg->_chat_msgs)
+    {
+        if (item && IsMediaKind(item->_msg_type))
+            ui->chat_page->UpdateMediaWaiting(item->_msg_id);
+    }
 }
 
 void ChatDialog::AppendIncomingMsgs(int from_uid, std::vector<std::shared_ptr<TextChatData>> msgs)
 {
+    auto friend_info = UserMgr::GetInstance()->GetFriendById(from_uid);
+    std::vector<std::shared_ptr<TextChatData>> fresh;
+    std::vector<std::shared_ptr<TextChatData>> updates;
+
+    if (friend_info != nullptr)
+    {
+        QHash<QString, std::shared_ptr<TextChatData>> known;
+        for (const auto& msg : friend_info->_chat_msgs)
+        {
+            if (msg && !msg->_msg_id.isEmpty())
+                known.insert(msg->_msg_id, msg);
+        }
+
+        for (const auto& msg : msgs)
+        {
+            if (!msg)
+                continue;
+            auto existing = known.find(msg->_msg_id);
+            if (!msg->_msg_id.isEmpty() && existing != known.end())
+            {
+                // the chunk stream and the metadata notification race each other; a chunk
+                // only carries the id-keyed name, so the metadata wins once it arrives
+                auto& target = existing.value();
+                if (IsMediaKind(msg->_msg_type))
+                {
+                    if (msg->_duration_ms > 0 && target->_duration_ms <= 0)
+                        target->_msg_content = msg->_msg_content;
+                    if (msg->_duration_ms > 0)
+                        target->_duration_ms = msg->_duration_ms;
+                    if (msg->_file_size > 0)
+                        target->_file_size = msg->_file_size;
+                    if (!msg->_local_path.isEmpty())
+                        target->_local_path = msg->_local_path;
+                }
+                updates.push_back(target);
+                continue;
+            }
+            if (!msg->_msg_id.isEmpty())
+                known.insert(msg->_msg_id, msg);
+            fresh.push_back(msg);
+        }
+    }
+    else
+    {
+        fresh = std::move(msgs);
+    }
+
+    if (from_uid == _cur_chat_uid)
+    {
+        for (const auto& update : updates)
+            ui->chat_page->AppendChatMsg(update);
+    }
+
+    if (fresh.empty())
+    {
+        auto it = _chat_items_added.find(from_uid);
+        if (it != _chat_items_added.end())
+        {
+            if (auto* chat_wid = qobject_cast<ChatUserWid*>(ui->chat_user_list->itemWidget(it.value())))
+                chat_wid->RefreshLastMsg();
+        }
+        return;
+    }
+
     auto it = _chat_items_added.find(from_uid);
     if (it != _chat_items_added.end())
     {
@@ -1056,10 +1141,10 @@ void ChatDialog::AppendIncomingMsgs(int from_uid, std::vector<std::shared_ptr<Te
         auto chat_wid = qobject_cast<ChatUserWid*>(widget);
         if (!chat_wid)
             return;
-        chat_wid->UpdateLastMsg(msgs);
+        chat_wid->UpdateLastMsg(fresh);
         // update the current chat page record
-        UpdateChatMsg(msgs);
-        UserMgr::GetInstance()->AppendFriendChatMsg(from_uid, msgs);
+        UpdateChatMsg(fresh);
+        UserMgr::GetInstance()->AppendFriendChatMsg(from_uid, fresh);
         // + a return, either omit else or write else.
     }
     else
@@ -1079,25 +1164,28 @@ void ChatDialog::AppendIncomingMsgs(int from_uid, std::vector<std::shared_ptr<Te
 
         QListWidgetItem* item = new QListWidgetItem;
         item->setSizeHint(chat_user_wid->sizeHint());
-        chat_user_wid->UpdateLastMsg(msgs);
-        UserMgr::GetInstance()->AppendFriendChatMsg(from_uid, msgs);
+        chat_user_wid->UpdateLastMsg(fresh);
+        UserMgr::GetInstance()->AppendFriendChatMsg(from_uid, fresh);
         ui->chat_user_list->insertItem(0, item);
         ui->chat_user_list->setItemWidget(item, chat_user_wid);
         _chat_items_added.insert(from_uid, item);
     }
 }
 
-void ChatDialog::slot_file_recv_started(QString file_id, int from_uid, QString name, qint64 size)
+void ChatDialog::slot_file_recv_started(QString file_id, int from_uid, QString name, qint64 size,
+                                        QString kind)
 {
     auto file_msg = std::make_shared<TextChatData>(file_id, name, from_uid,
-                                                   UserMgr::GetInstance()->GetUserInfo()->_uid, "file");
+                                                   UserMgr::GetInstance()->GetUserInfo()->_uid,
+                                                   kind.isEmpty() ? QStringLiteral("file") : kind);
     file_msg->_file_size = size;
     AppendIncomingMsgs(from_uid, {file_msg});
     // the chat may not be open yet, in which case the bubble is built from history later
     ui->chat_page->UpdateFileProgress(file_id, 0);
 }
 
-void ChatDialog::slot_file_recv_finished(QString file_id, int from_uid, QString name, QString path)
+void ChatDialog::slot_file_recv_finished(QString file_id, int from_uid, QString name, QString path,
+                                         QString kind)
 {
     // the bubble on the open page and the history entry are separate TextChatData objects, so
     // both need the path; a reopened chat rebuilds its bubble straight from the history
@@ -1106,7 +1194,7 @@ void ChatDialog::slot_file_recv_finished(QString file_id, int from_uid, QString 
     {
         for (const auto& msg : friend_info->_chat_msgs)
         {
-            if (msg != nullptr && msg->_msg_id == file_id && msg->_msg_type == "file")
+            if (msg != nullptr && msg->_msg_id == file_id)
             {
                 msg->_local_path = path;
                 break;
@@ -1114,7 +1202,7 @@ void ChatDialog::slot_file_recv_finished(QString file_id, int from_uid, QString 
         }
     }
     ui->chat_page->UpdateFileFinished(file_id, path);
-    qDebug() << "file" << name << "received into" << path;
+    qDebug() << (kind.isEmpty() ? "file" : "media") << name << "received into" << path;
 }
 
 void ChatDialog::slot_append_send_chat_msg(std::shared_ptr<TextChatData> msg_data)

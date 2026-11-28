@@ -2,6 +2,20 @@
 #include "liquidglass.h"
 #include "ui_chatuserwid.h"
 
+namespace
+{
+QString PreviewText(const std::shared_ptr<TextChatData>& msg)
+{
+    if (!msg)
+        return QString();
+    if (msg->_msg_type == QStringLiteral("voice"))
+        return QStringLiteral("[语音] ") + FormatDuration(msg->_duration_ms);
+    if (msg->_msg_type == QStringLiteral("file"))
+        return QStringLiteral("[文件] ") + msg->_msg_content;
+    return msg->_msg_content;
+}
+} // namespace
+
 ChatUserWid::ChatUserWid(QWidget* parent)
     : ListItemBase(parent),
       ui(new Ui::ChatUserWid)
@@ -71,8 +85,8 @@ void ChatUserWid::UpdateLastMsg(std::vector<std::shared_ptr<TextChatData>> msgs)
     QString last_msg = "";
     for (auto& msg : msgs)
     {
-        // the preview names the file instead of showing its opaque internal id
-        last_msg = msg->_msg_type == "file" ? QStringLiteral("[文件] ") + msg->_msg_content : msg->_msg_content;
+        // the preview names the media or file instead of showing its opaque internal id
+        last_msg = PreviewText(msg);
         _user_info->_chat_msgs.push_back(msg);
     }
 
@@ -86,7 +100,6 @@ void ChatUserWid::RefreshLastMsg()
         return;
 
     const auto& msg = _user_info->_chat_msgs.back();
-    _user_info->_last_msg =
-        msg->_msg_type == "file" ? QStringLiteral("[文件] ") + msg->_msg_content : msg->_msg_content;
+    _user_info->_last_msg = PreviewText(msg);
     ui->user_chat_lb->setText(_user_info->_last_msg);
 }

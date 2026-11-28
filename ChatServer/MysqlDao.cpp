@@ -563,8 +563,7 @@ bool MysqlDao::GetFriendList(int self_id, std::vector<std::shared_ptr<UserInfo>>
     return true;
 }
 
-bool MysqlDao::AddChatMessages(int from_uid, int to_uid,
-                               const std::vector<std::pair<std::string, std::string>>& messages)
+bool MysqlDao::AddChatMessages(int from_uid, int to_uid, const std::vector<ChatMessageRow>& messages)
 {
     if (messages.empty())
         return true;
@@ -582,14 +581,20 @@ bool MysqlDao::AddChatMessages(int from_uid, int to_uid,
         // INSERT IGNORE makes a retried batch idempotent: the msg_id is generated once by
         // the sender, so a repeat delivery must not create a second history row
         std::unique_ptr<sql::PreparedStatement> pstmt(
-            con->_con->prepareStatement("INSERT IGNORE INTO chat_message (msg_id, from_uid, to_uid, content) "
-                                        "VALUES (?, ?, ?, ?)"));
+            con->_con->prepareStatement(
+                "INSERT IGNORE INTO chat_message (msg_id, from_uid, to_uid, content, msg_type, media_meta) "
+                "VALUES (?, ?, ?, ?, ?, ?)"));
         for (const auto& msg : messages)
         {
-            pstmt->setString(1, msg.first);
+            pstmt->setString(1, msg.msg_id);
             pstmt->setInt(2, from_uid);
             pstmt->setInt(3, to_uid);
-            pstmt->setString(4, msg.second);
+            pstmt->setString(4, msg.content);
+            pstmt->setString(5, msg.msg_type.empty() ? "text" : msg.msg_type);
+            if (msg.media_meta.empty())
+                pstmt->setNull(6, sql::DataType::VARCHAR);
+            else
+                pstmt->setString(6, msg.media_meta);
             if (pstmt->executeUpdate() < 0)
                 return false;
         }
@@ -625,9 +630,10 @@ bool MysqlDao::GetChatHistory(int self_uid, int peer_uid, long long before_id, i
         const long long cursor =
             before_id > 0 ? before_id : std::numeric_limits<long long>::max();
         std::unique_ptr<sql::PreparedStatement> pstmt(
-            con->_con->prepareStatement("SELECT id, msg_id, from_uid, to_uid, content FROM chat_message "
-                                        "WHERE ((from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?)) "
-                                        "AND id < ? ORDER BY id DESC LIMIT ?"));
+            con->_con->prepareStatement(
+                "SELECT id, msg_id, from_uid, to_uid, content, msg_type, media_meta FROM chat_message "
+                "WHERE ((from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?)) "
+                "AND id < ? ORDER BY id DESC LIMIT ?"));
         pstmt->setInt(1, self_uid);
         pstmt->setInt(2, peer_uid);
         pstmt->setInt(3, peer_uid);
@@ -638,9 +644,13 @@ bool MysqlDao::GetChatHistory(int self_uid, int peer_uid, long long before_id, i
         std::unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
         while (res->next())
         {
+            std::string media_meta;
+            if (!res->isNull("media_meta"))
+                media_meta = res->getString("media_meta");
             messages.push_back(std::make_shared<ChatMessageInfo>(
                 res->getInt64("id"), res->getString("msg_id"), res->getInt("from_uid"),
-                res->getInt("to_uid"), res->getString("content")));
+                res->getInt("to_uid"), res->getString("content"), res->getString("msg_type"),
+                std::move(media_meta)));
         }
 
         if (static_cast<int>(messages.size()) > limit)

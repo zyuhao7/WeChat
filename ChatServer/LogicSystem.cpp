@@ -570,12 +570,15 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
         return;
     }
 
-    const Json::Value& arrays = root["text_array"];
+    Json::Value arrays = root["text_array"];
     if (!IsValidTextArray(arrays))
     {
         rtvalue["error"] = ErrorCodes::Error_Json;
         return;
     }
+
+    // keep only the canonical media fields; unknown wire keys never reach storage or the peer
+    NormalizeTextArray(arrays);
 
     rtvalue["text_array"] = arrays;
     rtvalue["fromuid"] = uid;
@@ -583,11 +586,17 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
 
     // store before forwarding: a peer that is offline has no session to notify, and this
     // row is what its client reads back when the conversation is opened again
-    std::vector<std::pair<std::string, std::string>> rows;
+    std::vector<ChatMessageRow> rows;
     rows.reserve(arrays.size());
     for (const auto& item : arrays)
     {
-        rows.emplace_back(item["msgid"].asString(), item["content"].asString());
+        ChatMessageRow row;
+        row.msg_id = item["msgid"].asString();
+        row.content = item["content"].asString();
+        row.msg_type = item["type"].asString();
+        if (row.msg_type != "text")
+            row.media_meta = CompactJson(item["meta"]);
+        rows.push_back(std::move(row));
     }
     if (!MysqlMgr::GetInstance()->AddChatMessages(uid, touid, rows))
     {
@@ -629,6 +638,10 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
         auto* text_msg = text_msg_req.add_textmsgs();
         text_msg->set_msgid(txt_obj["msgid"].asString());
         text_msg->set_msgcontent(txt_obj["content"].asString());
+        const std::string type = txt_obj["type"].asString();
+        text_msg->set_msgtype(type);
+        if (type != "text")
+            text_msg->set_media_meta(CompactJson(txt_obj["meta"]));
     }
 
     // send the notification
@@ -697,6 +710,13 @@ void LogicSystem::DealGetChatHistory(std::shared_ptr<CSession> session, const sh
         item["fromuid"] = msg->_from_uid;
         item["touid"] = msg->_to_uid;
         item["seq"] = static_cast<Json::Int64>(msg->_seq);
+        item["type"] = msg->_msg_type.empty() ? "text" : msg->_msg_type;
+        if (!msg->_media_meta.empty())
+        {
+            Json::Value meta;
+            if (ParseJsonObject(msg->_media_meta, meta))
+                item["meta"] = meta;
+        }
 
         const size_t item_size = item.toStyledString().size();
         if (body_size + item_size > MAX_BODY_BYTES)
@@ -779,6 +799,8 @@ void LogicSystem::DealFileMsg(std::shared_ptr<CSession> session, const short& ms
     notify["index"] = chunk.index;
     notify["total"] = chunk.total;
     notify["data"] = chunk.data;
+    if (!chunk.kind.empty())
+        notify["kind"] = chunk.kind;
 
     auto& cfg = ConfigMgr::Inst();
     auto self_name = cfg["SelfServer"]["Name"];
@@ -804,6 +826,7 @@ void LogicSystem::DealFileMsg(std::shared_ptr<CSession> session, const short& ms
     file_req.set_index(chunk.index);
     file_req.set_total(chunk.total);
     file_req.set_data(chunk.data);
+    file_req.set_kind(chunk.kind);
 
     FileMsgRsp rsp = ChatGrpcClient::GetInstance()->NotifyFileMsg(to_ip_value, file_req);
     rtvalue["error"] = rsp.error();

@@ -712,7 +712,7 @@ WeChat/
 
 ## 12. 教程进度对照（gitbookcpp.llfc.club day01–day45）
 
-本项目按教程逐日实现，当前进度跟进到 **day38**，另已提前完成 day31（文件传输）、day32（分布式锁）与 day41（Qt 粘包处理）。day30 为面试技巧，无代码产出。
+本项目按教程逐日实现，当前进度跟进到 **day39**，另已提前完成 day31（文件传输）、day32（分布式锁）与 day41（Qt 粘包处理）。day30 为面试技巧，无代码产出。
 
 `[x]` 已实现 / `[ ]` 未实现：
 
@@ -731,7 +731,7 @@ WeChat/
 [x] day36     Qt头像裁剪                                               → CropDialog（按 uid 存本地）
 [x] day37     聊天信息存储方案                                         → chat_message 表 + ID_GET_CHAT_HISTORY_REQ/RSP
 [x] day38     断点续传                                                 → FileTransferMgr 会话内重连续传（含对端节点重启）
-[ ] day39     多媒体信息传输（语音/视频消息）
+[x] day39     语音消息传输                                             → 1017/1019 的 type/meta + 1025/1027 的 kind
 [x] day40     分布式事务死锁分析                                         → 双向插入定序 + 1213/1205 重试 + 一致性边界
 [x] day41     Qt粘包分析和解决                                         → tcpmgr _b_recv_pending
 [ ] day42     通知客户端异步下载聊天图片
@@ -740,7 +740,9 @@ WeChat/
 [ ] day45     webrtc 信令服务器实现视频通信
 ```
 
-**后续待办顺序**：`day39 多媒体` → `day42-43 图片异步下载/聊天资源` → `day44-45 WebRTC 音视频`。
+**后续待办顺序**：`day42-43 图片异步下载/聊天资源` → `day44-45 WebRTC 音视频`。
+
+> 语音消息复用现有消息 ID：1017 的元数据（`type=voice` + `meta`）先落库到 `chat_message.msg_type/media_meta`，收到 1018 成功后才开始 1025 分片；1019/1029 携带 `type/meta`，1025/1027 携带 `kind`。**媒体字节不落服务端**，只做实时中继，发送方与接收方分别缓存在本地 `media/outgoing|incoming/<msgid>.<ext>`；接收方离线时历史仍有媒体占位，但显示“未接收”。限制：语音 ≤2MB/60s，元数据 ≤512B。
 
 > 聊天消息由发送方所在 ChatServer **先落库再转发**，因此对端离线也能在下次打开会话时拉回。打开会话先取最新 50 条，滚动到顶部时以当前最旧 `last_id` 继续向上翻页，响应携带 `has_more`；消息以 `msg_id` 去重、以自增 `id` 排序。
 

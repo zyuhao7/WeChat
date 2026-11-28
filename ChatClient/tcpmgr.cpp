@@ -477,16 +477,17 @@ void TcpMgr::initHandlers()
         qDebug() << "Auth Friend Success ";
     });
 
-    _handlers.insert(ID_TEXT_CHAT_MSG_RSP, [](ReqId id, int len, QByteArray data) {
+    _handlers.insert(ID_TEXT_CHAT_MSG_RSP, [this](ReqId id, int len, QByteArray data) {
         Q_UNUSED(len);
         qDebug() << "handle id is " << id << " data is " << data;
         // convert the QByteArray to a QJsonDocument
         QJsonDocument jsonDoc = QJsonDocument::fromJson(data);
 
         // check whether the conversion succeeded
-        if (jsonDoc.isNull())
+        if (!jsonDoc.isObject())
         {
             qDebug() << "Failed to create QJsonDocument.";
+            emit sig_text_chat_rsp(ErrorCodes::ERR_JSON, QJsonArray());
             return;
         }
 
@@ -496,10 +497,14 @@ void TcpMgr::initHandlers()
         {
             int err = ErrorCodes::ERR_JSON;
             qDebug() << "Chat Msg Rsp Failed, err is Json Parse Err" << err;
+            emit sig_text_chat_rsp(err, QJsonArray());
             return;
         }
 
         int err = jsonObj["error"].toInt();
+        // the array echoes the accepted items, which is how a pending media message learns
+        // that its metadata is stored and the chunk stream may start
+        emit sig_text_chat_rsp(err, jsonObj.value("text_array").toArray());
         if (err != ErrorCodes::SUCCESS)
         {
             qDebug() << "Chat Msg Rsp Failed, err is " << err;
@@ -572,10 +577,13 @@ void TcpMgr::initHandlers()
         for (const QJsonValue& value : arrays)
         {
             const QJsonObject item = value.toObject();
-            auto msg = std::make_shared<TextChatData>(item.value("msgid").toString(),
-                                                      item.value("content").toString(),
-                                                      item.value("fromuid").toInt(),
-                                                      item.value("touid").toInt());
+            std::shared_ptr<TextChatData> msg;
+            if (!ParseTextChatItem(item, item.value("fromuid").toInt(), item.value("touid").toInt(),
+                                   msg))
+            {
+                qWarning() << "drop malformed history item" << item.value("msgid").toString();
+                continue;
+            }
             msg->_seq = static_cast<qint64>(item.value("seq").toDouble());
             rsp->_chat_msgs.push_back(msg);
         }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <json/json.h>
+#include <json/writer.h>
 #include <climits>
 #include <memory>
 #include <string>
@@ -92,6 +93,7 @@ struct FileChunk
     int index = 0;
     int total = 0;
     std::string data;
+    std::string kind; // empty for a plain file; "voice" for a voice message
 };
 
 inline bool IsValidBase64(const std::string& str)
@@ -129,6 +131,69 @@ inline int FileChunkTotal(int file_size)
     return (file_size + FILE_CHUNK_BYTES - 1) / FILE_CHUNK_BYTES;
 }
 
+constexpr int MEDIA_VOICE_MAX_BYTES = 2 * 1024 * 1024;
+constexpr int MEDIA_VOICE_MAX_MS = 60 * 1000;
+constexpr int MEDIA_META_MAX_BYTES = 512;
+
+struct MediaMeta
+{
+    std::string file_id;
+    std::string name;
+    int size = 0;
+    int duration_ms = 0;
+};
+
+inline std::string CompactJson(const Json::Value& value)
+{
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    builder["emitUTF8"] = true;
+    return Json::writeString(builder, value);
+}
+
+// Rebuilds only the known fields, so an unknown key never reaches the database or a peer.
+inline Json::Value CanonicalMediaMeta(const MediaMeta& meta)
+{
+    Json::Value value(Json::objectValue);
+    value["fileid"] = meta.file_id;
+    value["name"] = meta.name;
+    value["size"] = meta.size;
+    value["duration_ms"] = meta.duration_ms;
+    return value;
+}
+
+// Validates one media item's meta against its type and message id. The caller replaces the
+// wire object with CanonicalMediaMeta(out) after this returns true.
+inline bool ParseMediaMeta(const Json::Value& value, const std::string& msg_id,
+                           const std::string& type, MediaMeta& out)
+{
+    if (!value.isObject())
+        return false;
+
+    MediaMeta meta;
+    if (!GetStringField(value, "fileid", meta.file_id) || !GetStringField(value, "name", meta.name) ||
+        !GetIntField(value, "size", meta.size) || !GetIntField(value, "duration_ms", meta.duration_ms))
+    {
+        return false;
+    }
+
+    if (meta.file_id != msg_id || !IsValidFileName(meta.name))
+        return false;
+
+    if (type != "voice")
+        return false;
+    if (meta.size <= 0 || meta.size > MEDIA_VOICE_MAX_BYTES)
+        return false;
+    if (meta.duration_ms <= 0 || meta.duration_ms > MEDIA_VOICE_MAX_MS)
+        return false;
+
+    if (CompactJson(CanonicalMediaMeta(meta)).size() > MEDIA_META_MAX_BYTES)
+        return false;
+
+    out = std::move(meta);
+    return true;
+}
+
 // Validates one chunk frame. `data` is length-checked but never decoded: the server has no
 // use for the bytes and a bad chunk then only fails at the receiver, which is where the
 // checksum-free design already puts the risk.
@@ -142,9 +207,21 @@ inline bool ParseFileChunk(const Json::Value& root, FileChunk& out)
     if (!GetStringField(root, "data", out.data))
         return false;
 
+    if (root.isMember("kind"))
+    {
+        if (!GetStringField(root, "kind", out.kind))
+            return false;
+        if (!out.kind.empty() && out.kind != "voice")
+            return false;
+    }
+    else
+        out.kind.clear();
+
+    const int max_size = out.kind == "voice" ? MEDIA_VOICE_MAX_BYTES : FILE_MAX_BYTES;
+
     if (out.file_id.empty() || out.file_id.size() > 64 || !IsValidFileName(out.file_name))
         return false;
-    if (out.file_size <= 0 || out.file_size > FILE_MAX_BYTES)
+    if (out.file_size <= 0 || out.file_size > max_size)
         return false;
     if (out.total != FileChunkTotal(out.file_size) || out.total <= 0)
         return false;
@@ -158,8 +235,9 @@ inline bool ParseFileChunk(const Json::Value& root, FileChunk& out)
     return IsValidBase64(out.data);
 }
 
-// A text message batch must be a non-empty array of {content: string, msgid: string}. The
-// bounds keep a batch inside the 2048-byte receive frame and the message table's columns.
+// A text message batch must be a non-empty array of {content: string, msgid: string}, with an
+// optional type and media meta. The bounds keep a batch inside the 2048-byte receive frame and
+// the message table's columns.
 inline bool IsValidTextArray(const Json::Value& arr)
 {
     if (!arr.isArray() || arr.empty())
@@ -175,8 +253,57 @@ inline bool IsValidTextArray(const Json::Value& arr)
             return false;
         if (item["content"].asString().size() > 2048)
             return false;
+
+        std::string type = "text";
+        if (item.isMember("type"))
+        {
+            if (!item["type"].isString())
+                return false;
+            type = item["type"].asString();
+            if (type.empty())
+                type = "text";
+        }
+        if (type == "text")
+            continue;
+        if (type != "voice")
+            return false;
+        if (item["content"].asString().empty())
+            return false;
+
+        MediaMeta meta;
+        if (!ParseMediaMeta(item["meta"], msg_id, type, meta))
+            return false;
     }
     return true;
+}
+
+// Replaces every media item's wire meta with the canonical six-field object, so unknown keys
+// never reach storage or a peer. Validation must have passed first.
+inline void NormalizeTextArray(Json::Value& arr)
+{
+    for (auto& item : arr)
+    {
+        std::string type = "text";
+        if (item.isMember("type") && item["type"].isString())
+        {
+            type = item["type"].asString();
+            if (type.empty())
+                type = "text";
+        }
+
+        if (type == "text")
+        {
+            item["type"] = "text";
+            item.removeMember("meta");
+            continue;
+        }
+
+        MediaMeta meta;
+        if (!ParseMediaMeta(item["meta"], item["msgid"].asString(), type, meta))
+            continue;
+        item["type"] = type;
+        item["meta"] = CanonicalMediaMeta(meta);
+    }
 }
 
 constexpr int CHAT_HISTORY_MAX_LIMIT = 50;
