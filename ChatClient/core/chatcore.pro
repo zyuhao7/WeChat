@@ -4,7 +4,7 @@ TEMPLATE = lib
 TARGET = chatcore
 CONFIG += staticlib c++17
 CONFIG -= app_bundle
-QT += core gui network websockets widgets
+QT += core gui network websockets widgets multimedia
 
 CHATCLIENT_DIR = $$PWD/..
 INCLUDEPATH += $$CHATCLIENT_DIR

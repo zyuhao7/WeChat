@@ -14,10 +14,27 @@
 #include "tcpmgr.h"
 #include "filebubble.h"
 #include "filetransfermgr.h"
+#include "mediabubble.h"
+#include "mediarecorder.h"
+#include <QDateTime>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QAudioDevice>
+#include <QMediaDevices>
+#include <QTimer>
 #include <QUuid>
 #include "ElaMessageBar.h"
+
+namespace
+{
+// WSLg advertises a phantom input but exposes no ALSA devices; QMediaRecorder then never
+// reaches StoppedState, so capture is unavailable and the file picker is the only safe path.
+bool CaptureDeviceAvailable()
+{
+    // WSLg exposes audio only through a PulseAudio socket, without /dev/snd
+    return QFileInfo::exists(QStringLiteral("/dev/snd")) || qEnvironmentVariableIsSet("PULSE_SERVER");
+}
+} // namespace
 
 ChatPage::ChatPage(QWidget* parent)
     : QWidget(parent),
@@ -29,13 +46,23 @@ ChatPage::ChatPage(QWidget* parent)
     // set the icon style
     ui->emo_lb->SetState("normal", "hover", "press", "normal", "hover", "press");
     ui->file_lb->SetState("normal", "hover", "press", "normal", "hover", "press");
+    ui->voice_lb->SetState("normal", "hover", "press", "normal", "hover", "press");
     ui->emo_lb->SetIcons(ElaIconType::FaceSmile, ElaIconType::FaceSmile, 20);
     ui->file_lb->SetIcons(ElaIconType::Paperclip, ElaIconType::Paperclip, 20);
+    ui->voice_lb->SetIcons(ElaIconType::Microphone, ElaIconType::Microphone, 20);
 
     // add the Enter-to-send-message signal
     connect(ui->chatEdit, &MessageTextEdit::send, this, &ChatPage::on_send_btn_clicked);
     connect(ui->file_lb, &ClickedLabel::clicked, this, &ChatPage::on_file_lb_clicked);
+    connect(ui->voice_lb, &ClickedLabel::clicked, this, &ChatPage::on_voice_lb_clicked);
     connect(ui->chat_data_list, &ChatView::sig_reached_top, this, &ChatPage::sig_load_more_history);
+    connect(TcpMgr::GetInstance().get(), &TcpMgr::sig_text_chat_rsp, this,
+            &ChatPage::OnTextChatRsp);
+
+    // no device or an unsupported encoder: importing a file is the fallback path
+    ui->voice_lb->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui->voice_lb, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint&) { ImportVoice(); });
 
     // a message typed while the socket is down would be dropped silently, so hold the draft back
     connect(TcpMgr::GetInstance().get(), &TcpMgr::sig_reconnecting, this, [this](int, int) {
@@ -64,6 +91,8 @@ void ChatPage::SetUserInfo(std::shared_ptr<UserInfo> user_info)
     ui->chat_data_list->removeAllItem();
     _file_bubbles.clear();
     _file_msgs.clear();
+    _media_msgs.clear();
+    _rendered_ids.clear();
     for (auto& msg : user_info->_chat_msgs)
     {
         AppendChatMsg(msg);
@@ -72,8 +101,30 @@ void ChatPage::SetUserInfo(std::shared_ptr<UserInfo> user_info)
 
 void ChatPage::AppendChatMsg(std::shared_ptr<TextChatData> msg)
 {
+    if (!msg)
+        return;
+
+    if (!msg->_msg_id.isEmpty() && _rendered_ids.contains(msg->_msg_id))
+    {
+        // the chunk stream and the metadata notification can arrive in either order; the
+        // second one only fills in the missing fields
+        auto existing = _media_msgs.find(msg->_msg_id);
+        if (existing != _media_msgs.end())
+        {
+            MergeMediaInfo(existing.value(), msg);
+            auto bubble = _voice_bubbles.find(msg->_msg_id);
+            if (bubble != _voice_bubbles.end())
+                bubble.value()->setDuration(existing.value()->_duration_ms);
+        }
+        return;
+    }
+
     if (auto* item = MakeChatItem(msg))
+    {
         ui->chat_data_list->appendChatItem(item);
+        if (!msg->_msg_id.isEmpty())
+            _rendered_ids.insert(msg->_msg_id);
+    }
 }
 
 void ChatPage::PrependChatMsgs(const std::vector<std::shared_ptr<TextChatData>>& msgs)
@@ -82,7 +133,11 @@ void ChatPage::PrependChatMsgs(const std::vector<std::shared_ptr<TextChatData>>&
     for (const auto& msg : msgs)
     {
         if (auto* item = MakeChatItem(msg))
+        {
             items.append(item);
+            if (!msg->_msg_id.isEmpty())
+                _rendered_ids.insert(msg->_msg_id);
+        }
     }
     ui->chat_data_list->prependChatItems(items);
 }
@@ -119,10 +174,61 @@ ChatItemBase* ChatPage::MakeChatItem(std::shared_ptr<TextChatData> msg)
 
 QWidget* ChatPage::MakeBubble(ChatRole role, std::shared_ptr<TextChatData> msg)
 {
+    if (msg->_msg_type == QStringLiteral("voice"))
+        return AddVoiceBubble(role, msg);
     if (msg->_msg_type != "file")
         return new TextBubble(role, msg->_msg_content);
 
     return AddFileBubble(role, msg);
+}
+
+VoiceBubble* ChatPage::AddVoiceBubble(ChatRole role, std::shared_ptr<TextChatData> msg)
+{
+    const bool is_self = role == ChatRole::Self;
+    QString path = msg->_local_path;
+    if (path.isEmpty() || !QFileInfo::exists(path))
+    {
+        path = FileTransferMgr::MediaCachePath(is_self, msg->_msg_id, msg->_msg_content,
+                                               msg->_msg_type);
+        if (!path.isEmpty() && QFileInfo::exists(path))
+            msg->_local_path = path;
+        else
+            path.clear();
+    }
+
+    auto* bubble = new VoiceBubble(role, msg->_duration_ms);
+    if (!path.isEmpty())
+    {
+        bubble->setPath(path);
+        bubble->setStatus(is_self ? QStringLiteral("已发送 · 点击播放")
+                                  : QStringLiteral("已接收 · 点击播放"));
+    }
+    else
+    {
+        bubble->setStatus(is_self ? QStringLiteral("文件已删除") : QStringLiteral("未接收"));
+    }
+
+    connect(bubble, &VoiceBubble::sig_activated, this,
+            [this, bubble](VoiceBubble*) { StopOtherVoice(bubble); });
+
+    _voice_bubbles.insert(msg->_msg_id, bubble);
+    _media_msgs.insert(msg->_msg_id, msg);
+    return bubble;
+}
+
+void ChatPage::MergeMediaInfo(const std::shared_ptr<TextChatData>& existing,
+                              const std::shared_ptr<TextChatData>& incoming)
+{
+    if (!existing || !incoming)
+        return;
+    if (existing->_msg_content.isEmpty())
+        existing->_msg_content = incoming->_msg_content;
+    if (existing->_duration_ms <= 0)
+        existing->_duration_ms = incoming->_duration_ms;
+    if (existing->_file_size <= 0)
+        existing->_file_size = incoming->_file_size;
+    if (existing->_local_path.isEmpty())
+        existing->_local_path = incoming->_local_path;
 }
 
 FileBubble* ChatPage::AddFileBubble(ChatRole role, std::shared_ptr<TextChatData> msg)
@@ -146,6 +252,13 @@ FileBubble* ChatPage::AddFileBubble(ChatRole role, std::shared_ptr<TextChatData>
 
 void ChatPage::UpdateFileProgress(const QString& file_id, int percent)
 {
+    auto voice = _voice_bubbles.find(file_id);
+    if (voice != _voice_bubbles.end())
+    {
+        voice.value()->setStatus(QStringLiteral("传输中 %1%").arg(percent));
+        return;
+    }
+
     auto it = _file_bubbles.find(file_id);
     if (it != _file_bubbles.end())
         it.value()->setStatus(QStringLiteral("传输中 %1%").arg(percent));
@@ -153,6 +266,29 @@ void ChatPage::UpdateFileProgress(const QString& file_id, int percent)
 
 void ChatPage::UpdateFileFinished(const QString& file_id, const QString& path)
 {
+    auto media = _voice_bubbles.find(file_id);
+    if (media != _voice_bubbles.end())
+    {
+        auto msg = _media_msgs.value(file_id);
+        const bool is_self = msg != nullptr && UserMgr::GetInstance()->GetUserInfo() != nullptr &&
+                             msg->_from_uid == UserMgr::GetInstance()->GetUserInfo()->_uid;
+        const QString final_path = path.isEmpty() && msg != nullptr ? msg->_local_path : path;
+        if (msg != nullptr && !final_path.isEmpty())
+            msg->_local_path = final_path;
+
+        if (!final_path.isEmpty())
+        {
+            media.value()->setPath(final_path);
+            media.value()->setStatus(is_self ? QStringLiteral("已发送 · 点击播放")
+                                             : QStringLiteral("已接收 · 点击播放"));
+        }
+        else
+        {
+            media.value()->setStatus(is_self ? QStringLiteral("已发送") : QStringLiteral("未接收"));
+        }
+        return;
+    }
+
     auto bubble = _file_bubbles.find(file_id);
     if (bubble == _file_bubbles.end())
         return;
@@ -168,9 +304,40 @@ void ChatPage::UpdateFileFinished(const QString& file_id, const QString& path)
 
 void ChatPage::UpdateFileFailed(const QString& file_id, const QString& reason)
 {
+    Q_UNUSED(reason);
+    auto media = _voice_bubbles.find(file_id);
+    if (media != _voice_bubbles.end())
+    {
+        auto msg = _media_msgs.value(file_id);
+        const bool is_self = msg != nullptr && UserMgr::GetInstance()->GetUserInfo() != nullptr &&
+                             msg->_from_uid == UserMgr::GetInstance()->GetUserInfo()->_uid;
+        media.value()->setStatus(is_self ? QStringLiteral("未发送") : QStringLiteral("接收失败"));
+        return;
+    }
+
     auto it = _file_bubbles.find(file_id);
     if (it != _file_bubbles.end())
         it.value()->setFailed(reason);
+}
+
+void ChatPage::UpdateMediaWaiting(const QString& file_id)
+{
+    auto bubble = _voice_bubbles.find(file_id);
+    if (bubble == _voice_bubbles.end() || !bubble.value()->path().isEmpty())
+        return;
+    const QString status = bubble.value()->statusText();
+    if (status.isEmpty() || status == QStringLiteral("未接收"))
+        bubble.value()->setStatus(QStringLiteral("等待接收"));
+}
+
+void ChatPage::StopOtherVoice(VoiceBubble* keep)
+{
+    for (auto* bubble : _voice_bubbles)
+    {
+        if (bubble == keep)
+            continue;
+        bubble->stopPlayback();
+    }
 }
 
 void ChatPage::on_file_lb_clicked()
@@ -180,6 +347,224 @@ void ChatPage::on_file_lb_clicked()
     const QStringList files = QFileDialog::getOpenFileNames(this, QStringLiteral("选择要发送的文件"));
     if (!files.isEmpty())
         ui->chatEdit->insertFileFromUrl(files);
+}
+
+void ChatPage::on_voice_lb_clicked()
+{
+    if (_user_info == nullptr)
+        return;
+    if (!CaptureDeviceAvailable() || QMediaDevices::defaultAudioInput().isNull())
+    {
+        ShowMediaError(QStringLiteral("当前环境无法录音，请选择语音文件"));
+        ImportVoice();
+        return;
+    }
+
+    MediaCaptureDialog dialog(this);
+    if (dialog.exec() == QDialog::Accepted)
+        SendVoiceMessage(dialog.path(), dialog.durationMs());
+    else if (dialog.recordingFailed())
+    {
+        ShowMediaError(QStringLiteral("录制失败：%1，请选择语音文件发送").arg(dialog.errorMessage()));
+        ImportVoice();
+    }
+}
+
+void ChatPage::ImportVoice()
+{
+    if (_user_info == nullptr)
+        return;
+
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择语音文件"), QString(),
+                                                      QStringLiteral("语音 (*.ogg *.wav *.mp3 *.m4a)"));
+    if (path.isEmpty())
+        return;
+
+    const QFileInfo info(path);
+    if (!IsValidMediaExtension(QStringLiteral("voice"), info.suffix().toLower()))
+    {
+        ShowMediaError(QStringLiteral("语音文件格式不支持"));
+        return;
+    }
+    if (!info.exists() || info.size() <= 0 || info.size() > MEDIA_VOICE_MAX_BYTES)
+    {
+        ShowMediaError(QStringLiteral("语音文件超过大小限制"));
+        return;
+    }
+
+    // an imported file has no trustworthy duration, so read it before accepting the send
+    const int duration_ms = ProbeMediaDurationMs(path);
+    if (duration_ms <= 0)
+    {
+        ShowMediaError(QStringLiteral("无法读取语音时长"));
+        return;
+    }
+    if (duration_ms > MEDIA_VOICE_MAX_MS)
+    {
+        ShowMediaError(QStringLiteral("语音时长超出限制"));
+        return;
+    }
+
+    SendVoiceMessage(path, duration_ms);
+}
+
+void ChatPage::SendVoiceMessage(const QString& path, int duration_ms)
+{
+    if (_user_info == nullptr)
+        return;
+    auto self_info = UserMgr::GetInstance()->GetUserInfo();
+    if (!self_info)
+        return;
+    if (_reconnecting)
+    {
+        ShowMediaError(QStringLiteral("连接已断开，正在重连，消息未发送"));
+        return;
+    }
+
+    const QFileInfo source(path);
+    const QString ext = source.suffix().toLower();
+    if (!source.exists() || source.size() <= 0 ||
+        !IsValidMediaExtension(QStringLiteral("voice"), ext))
+    {
+        ShowMediaError(QStringLiteral("语音文件无效"));
+        return;
+    }
+    if (source.size() > MEDIA_VOICE_MAX_BYTES)
+    {
+        ShowMediaError(QStringLiteral("语音文件超过大小限制"));
+        return;
+    }
+    if (duration_ms <= 0 || duration_ms > MEDIA_VOICE_MAX_MS)
+    {
+        ShowMediaError(QStringLiteral("语音时长超出限制"));
+        return;
+    }
+
+    const QString msgid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString display_name = QStringLiteral("voice-%1.%2")
+                                     .arg(QDateTime::currentDateTime().toString(
+                                              QStringLiteral("yyyyMMdd-HHmmss")),
+                                          ext);
+    const QString outgoing =
+        FileTransferMgr::MediaCachePath(true, msgid, display_name, QStringLiteral("voice"));
+    if (outgoing.isEmpty() || !QDir().mkpath(QFileInfo(outgoing).absolutePath()))
+    {
+        ShowMediaError(QStringLiteral("无法保存语音文件"));
+        return;
+    }
+
+    // a recording is ours and lives in the temp dir; an imported file stays where the user
+    // put it
+    const bool is_temp = source.absolutePath() == QDir::tempPath();
+    if (!(is_temp && QFile::rename(path, outgoing)))
+    {
+        if (!QFile::copy(path, outgoing))
+        {
+            QFile::remove(outgoing);
+            ShowMediaError(QStringLiteral("无法保存语音文件"));
+            return;
+        }
+        if (is_temp)
+            QFile::remove(path);
+    }
+
+    const QFileInfo stored(outgoing);
+    auto msg = std::make_shared<TextChatData>(msgid, display_name, self_info->_uid,
+                                              _user_info->_uid, QStringLiteral("voice"));
+    msg->_file_size = stored.size();
+    msg->_local_path = outgoing;
+    msg->_duration_ms = duration_ms;
+
+    if (auto* bubble = AddVoiceBubble(ChatRole::Self, msg))
+        bubble->setStatus(QStringLiteral("发送中"));
+    emit sig_append_send_chat_msg(msg);
+
+    QJsonObject meta;
+    meta["fileid"] = msgid;
+    meta["name"] = display_name;
+    meta["size"] = static_cast<double>(stored.size());
+    meta["duration_ms"] = duration_ms;
+
+    QJsonObject item;
+    item["msgid"] = msgid;
+    item["content"] = display_name;
+    item["type"] = QStringLiteral("voice");
+    item["meta"] = meta;
+
+    QJsonArray array;
+    array.append(item);
+
+    QJsonObject root;
+    root["fromuid"] = self_info->_uid;
+    root["touid"] = _user_info->_uid;
+    root["text_array"] = array;
+    const QByteArray jsonData = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (jsonData.size() > 2048)
+    {
+        if (auto bubble = _voice_bubbles.find(msgid); bubble != _voice_bubbles.end())
+            bubble.value()->setStatus(QStringLiteral("发送失败"));
+        ShowMediaError(QStringLiteral("语音信息超过单帧限制"));
+        return;
+    }
+
+    _pending_media.insert(msgid, msg);
+    // a lost reply must not leave the bubble waiting forever
+    QTimer::singleShot(10000, this, [this, msgid]() {
+        auto it = _pending_media.find(msgid);
+        if (it == _pending_media.end())
+            return;
+        _pending_media.erase(it);
+        auto bubble = _voice_bubbles.find(msgid);
+        if (bubble != _voice_bubbles.end())
+            bubble.value()->setStatus(QStringLiteral("发送失败"));
+    });
+
+    emit TcpMgr::GetInstance() -> sig_send_data(ReqId::ID_TEXT_CHAT_MSG_REQ, jsonData);
+}
+
+void ChatPage::OnTextChatRsp(int error, const QJsonArray& text_array)
+{
+    if (error == ErrorCodes::SUCCESS)
+    {
+        for (const auto& value : text_array)
+        {
+            const QString msgid = value.toObject().value(QStringLiteral("msgid")).toString();
+            auto it = _pending_media.find(msgid);
+            if (it == _pending_media.end())
+                continue;
+            auto msg = it.value();
+            _pending_media.erase(it);
+
+            QString send_error;
+            const QString sent = FileTransferMgr::GetInstance()->SendMedia(
+                msg->_to_uid, msg->_local_path, msgid, msg->_msg_type, &send_error);
+            auto bubble = _voice_bubbles.find(msgid);
+            if (bubble != _voice_bubbles.end())
+                bubble.value()->setStatus(sent.isEmpty()
+                                              ? QStringLiteral("发送失败")
+                                              : QStringLiteral("传输中 0%"));
+        }
+        return;
+    }
+
+    if (_pending_media.isEmpty())
+        return;
+
+    // the failure reply carries no echoed item, and every pending item was waiting on this
+    // acknowledgement, so none of them can start its chunk stream
+    for (auto it = _pending_media.begin(); it != _pending_media.end(); ++it)
+    {
+        auto bubble = _voice_bubbles.find(it.key());
+        if (bubble != _voice_bubbles.end())
+            bubble.value()->setStatus(QStringLiteral("发送失败"));
+    }
+    _pending_media.clear();
+}
+
+void ChatPage::ShowMediaError(const QString& text)
+{
+    ElaMessageBar::warning(ElaMessageBarType::TopRight, QStringLiteral("媒体消息"), text, 3000,
+                           this);
 }
 
 void ChatPage::paintEvent(QPaintEvent* event)

@@ -17,7 +17,8 @@ int main(int argc, char* argv[])
                            createChatDialogTest(), createChatDialogTextMsgTest(),
                            createServerErrorTextTest(), createFileTransferHelpersTest(),
                            createCropDialogHelpersTest(), createUiWiringTest(),
-                           createChatViewTest(), createTcpMgrReconnectTest()})
+                           createChatViewTest(), createTcpMgrReconnectTest(),
+                           createMediaMessageTest()})
     {
         status |= QTest::qExec(suite, argc, argv);
         delete suite;

@@ -16,6 +16,7 @@ import socket
 import struct
 import sys
 import urllib.request
+import uuid
 
 GATE = "http://127.0.0.1:8080"
 
@@ -32,6 +33,9 @@ ID_NOTIFY_AUTH = 1015
 ID_TEXT_REQ = 1017
 ID_TEXT_RSP = 1018
 ID_NOTIFY_TEXT = 1019
+ID_FILE_REQ = 1025
+ID_FILE_RSP = 1026
+ID_NOTIFY_FILE = 1027
 ID_HISTORY_REQ = 1028
 ID_HISTORY_RSP = 1029
 
@@ -245,10 +249,11 @@ def main():
           notify.get("fromuid") == b_cred["uid"], f"notify={notify}")
 
     # 4. text chat -> rsp to sender + notify to peer
+    text_id = f"e2e-text-{uuid.uuid4().hex}"
     a.send(ID_TEXT_REQ, {
         "fromuid": a_cred["uid"],
         "touid": b_cred["uid"],
-        "text_array": [{"msgid": "1", "content": "hello from mock1"}],
+        "text_array": [{"msgid": text_id, "content": "hello from mock1"}],
     })
     rsp = a.expect(ID_TEXT_RSP, "mock1")
     check("text chat rsp", rsp.get("error") == 0, f"error={rsp.get('error')}")
@@ -269,6 +274,62 @@ def main():
           f"last={msgs[-1] if msgs else None}")
     check("history is oldest-first and cursored", seqs == sorted(seqs) and all(seqs),
           f"seqs={seqs}")
+
+    # 6. media metadata (voice) -> rsp + notify, then its single chunk is relayed
+    media_id = f"e2e-media-{uuid.uuid4().hex}"
+    media_meta = {
+        "fileid": media_id,
+        "name": "voice.ogg",
+        "size": 8,
+        "duration_ms": 1200,
+    }
+    a.send(ID_TEXT_REQ, {
+        "fromuid": a_cred["uid"],
+        "touid": b_cred["uid"],
+        "text_array": [{
+            "msgid": media_id,
+            "content": "voice.ogg",
+            "type": "voice",
+            "meta": media_meta,
+        }],
+    })
+    rsp = a.expect(ID_TEXT_RSP, "mock1")
+    check("media metadata rsp", rsp.get("error") == 0, f"error={rsp.get('error')}")
+    notify = b.expect(ID_NOTIFY_TEXT, "mock2")
+    item = notify.get("text_array", [{}])[0]
+    check("peer got media metadata",
+          item.get("type") == "voice" and item.get("meta", {}).get("fileid") == media_id,
+          f"item={item}")
+
+    payload = base64.b64encode(b"OggSdata").decode()
+    a.send(ID_FILE_REQ, {
+        "fromuid": a_cred["uid"],
+        "touid": b_cred["uid"],
+        "fileid": media_id,
+        "filename": "voice.ogg",
+        "filesize": 8,
+        "index": 0,
+        "total": 1,
+        "kind": "voice",
+        "data": payload,
+    })
+    rsp = a.expect(ID_FILE_RSP, "mock1")
+    check("media chunk rsp",
+          rsp.get("error") == 0 and rsp.get("fileid") == media_id, f"rsp={rsp}")
+    chunk = b.expect(ID_NOTIFY_FILE, "mock2")
+    check("peer got media chunk",
+          chunk.get("fileid") == media_id and chunk.get("kind") == "voice"
+          and chunk.get("data") == payload, f"chunk={chunk}")
+
+    # 7. history keeps the media type and metadata
+    a.send(ID_HISTORY_REQ, {"touid": b_cred["uid"], "limit": 50})
+    rsp = a.expect(ID_HISTORY_RSP, "mock1")
+    msgs = rsp.get("text_array", [])
+    stored = [m for m in msgs if m.get("msgid") == media_id]
+    check("history stores media type/meta",
+          len(stored) == 1 and stored[0].get("type") == "voice"
+          and stored[0].get("meta", {}).get("fileid") == media_id,
+          f"stored={stored}")
 
     a.close()
     b.close()

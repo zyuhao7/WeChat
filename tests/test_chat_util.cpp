@@ -436,3 +436,192 @@ TEST(FileChunkFrame, WorstCaseStillFitsTheReceiveBuffer)
     EXPECT_LE(body.size(), MAX_LENGTH);
     EXPECT_TRUE(IsSendableBodyLen(body.size()));
 }
+
+namespace
+{
+Json::Value MakeVoiceMeta()
+{
+    Json::Value meta;
+    meta["fileid"] = "m1";
+    meta["name"] = "note.ogg";
+    meta["size"] = 4096;
+    meta["duration_ms"] = 3000;
+    return meta;
+}
+
+Json::Value MakeMediaItem(const char* type, const Json::Value& meta)
+{
+    Json::Value item;
+    item["msgid"] = "m1";
+    item["content"] = "m1";
+    item["type"] = type;
+    item["meta"] = meta;
+    return item;
+}
+
+Json::Value AsArray(const Json::Value& item)
+{
+    Json::Value arr(Json::arrayValue);
+    arr.append(item);
+    return arr;
+}
+} // namespace
+
+TEST(ParseMediaMeta, AcceptsVoice)
+{
+    MediaMeta meta;
+    EXPECT_TRUE(ParseMediaMeta(MakeVoiceMeta(), "m1", "voice", meta));
+    EXPECT_EQ(meta.name, "note.ogg");
+    EXPECT_EQ(meta.duration_ms, 3000);
+
+    // video is no longer a supported type
+    Json::Value clip = MakeVoiceMeta();
+    clip["name"] = "clip.mp4";
+    EXPECT_FALSE(ParseMediaMeta(clip, "m1", "video", meta));
+}
+
+TEST(ParseMediaMeta, RejectsMismatchedOrMissingFields)
+{
+    MediaMeta meta;
+    for (const char* key : {"fileid", "name", "size", "duration_ms"})
+    {
+        Json::Value value = MakeVoiceMeta();
+        value.removeMember(key);
+        EXPECT_FALSE(ParseMediaMeta(value, "m1", "voice", meta)) << key;
+    }
+
+    Json::Value value = MakeVoiceMeta();
+    value["fileid"] = "other";
+    EXPECT_FALSE(ParseMediaMeta(value, "m1", "voice", meta));
+
+    // msgid and fileid are the same token on the wire
+    EXPECT_FALSE(ParseMediaMeta(MakeVoiceMeta(), "", "voice", meta));
+    EXPECT_FALSE(ParseMediaMeta(MakeVoiceMeta(), "m1", "image", meta));
+    EXPECT_FALSE(ParseMediaMeta(MakeVoiceMeta(), "m1", "text", meta));
+    EXPECT_FALSE(ParseMediaMeta(Json::Value("x"), "m1", "voice", meta));
+}
+
+TEST(ParseMediaMeta, EnforcesTypeLimits)
+{
+    MediaMeta meta;
+
+    Json::Value value = MakeVoiceMeta();
+    value["size"] = MEDIA_VOICE_MAX_BYTES + 1;
+    EXPECT_FALSE(ParseMediaMeta(value, "m1", "voice", meta));
+
+    value = MakeVoiceMeta();
+    value["duration_ms"] = MEDIA_VOICE_MAX_MS + 1;
+    EXPECT_FALSE(ParseMediaMeta(value, "m1", "voice", meta));
+
+    value = MakeVoiceMeta();
+    value["name"] = "../note.ogg";
+    EXPECT_FALSE(ParseMediaMeta(value, "m1", "voice", meta));
+}
+
+TEST(ParseMediaMeta, LargestCanonicalMetaFitsTheBudget)
+{
+    Json::Value value = MakeVoiceMeta();
+    value["name"] = std::string(FILE_MAX_NAME_BYTES, 'n');
+    value["size"] = MEDIA_VOICE_MAX_BYTES;
+    value["duration_ms"] = MEDIA_VOICE_MAX_MS;
+    MediaMeta meta;
+    EXPECT_TRUE(ParseMediaMeta(value, "m1", "voice", meta));
+    EXPECT_LE(CompactJson(CanonicalMediaMeta(meta)).size(), MEDIA_META_MAX_BYTES);
+}
+
+TEST(IsValidTextArray, MediaItems)
+{
+    EXPECT_TRUE(IsValidTextArray(AsArray(MakeMediaItem("voice", MakeVoiceMeta()))));
+    EXPECT_FALSE(IsValidTextArray(AsArray(MakeMediaItem("video", MakeVoiceMeta()))));
+
+    // a plain item defaults to text
+    Json::Value plain;
+    plain["msgid"] = "m2";
+    plain["content"] = "hi";
+    EXPECT_TRUE(IsValidTextArray(AsArray(plain)));
+
+    Json::Value item = MakeMediaItem("voice", MakeVoiceMeta());
+    item["type"] = "image";
+    EXPECT_FALSE(IsValidTextArray(AsArray(item)));
+
+    item = MakeMediaItem("voice", MakeVoiceMeta());
+    item["type"] = 7;
+    EXPECT_FALSE(IsValidTextArray(AsArray(item)));
+
+    // media must point at a transfer, so an empty content is rejected
+    item = MakeMediaItem("voice", MakeVoiceMeta());
+    item["content"] = "";
+    EXPECT_FALSE(IsValidTextArray(AsArray(item)));
+
+    item = MakeMediaItem("voice", MakeVoiceMeta());
+    item.removeMember("meta");
+    EXPECT_FALSE(IsValidTextArray(AsArray(item)));
+
+    // fileid must match this item's msgid
+    item = MakeMediaItem("voice", MakeVoiceMeta());
+    item["msgid"] = "m9";
+    EXPECT_FALSE(IsValidTextArray(AsArray(item)));
+}
+
+TEST(NormalizeTextArray, KeepsOnlyCanonicalFields)
+{
+    Json::Value arr(Json::arrayValue);
+    Json::Value plain;
+    plain["msgid"] = "m2";
+    plain["content"] = "hi";
+    plain["meta"] = "junk";
+    arr.append(plain);
+
+    Json::Value media = MakeMediaItem("voice", MakeVoiceMeta());
+    media["meta"]["evil"] = "drop me";
+    media["extra"] = 1;
+    arr.append(media);
+
+    NormalizeTextArray(arr);
+
+    EXPECT_EQ(arr[0]["type"].asString(), "text");
+    EXPECT_FALSE(arr[0].isMember("meta"));
+
+    EXPECT_EQ(arr[1]["type"].asString(), "voice");
+    EXPECT_EQ(arr[1]["msgid"].asString(), "m1");
+    EXPECT_EQ(arr[1]["content"].asString(), "m1");
+    EXPECT_EQ(arr[1]["meta"]["fileid"].asString(), "m1");
+    EXPECT_FALSE(arr[1]["meta"].isMember("evil"));
+    // the canonical object is rebuilt as exactly the four known keys
+    EXPECT_EQ(arr[1]["meta"].size(), 4u);
+}
+
+TEST(ParseFileChunk, MediaKindAndLimits)
+{
+    FileChunk chunk;
+
+    Json::Value root = MakeChunk();
+    root["kind"] = "voice";
+    EXPECT_TRUE(ParseFileChunk(root, chunk));
+    EXPECT_EQ(chunk.kind, "voice");
+
+    root = MakeChunk();
+    root["kind"] = "video";
+    EXPECT_FALSE(ParseFileChunk(root, chunk));
+
+    root = MakeChunk();
+    root["kind"] = "image";
+    EXPECT_FALSE(ParseFileChunk(root, chunk));
+
+    root = MakeChunk();
+    root["kind"] = 1;
+    EXPECT_FALSE(ParseFileChunk(root, chunk));
+
+    // a voice chunk may not carry a full-file-size file
+    root = MakeChunk();
+    root["kind"] = "voice";
+    root["filesize"] = MEDIA_VOICE_MAX_BYTES + 1;
+    root["total"] = FileChunkTotal(MEDIA_VOICE_MAX_BYTES + 1);
+    EXPECT_FALSE(ParseFileChunk(root, chunk));
+
+    // the same size is fine when the frame declares no media kind
+    root = MakeChunk();
+    root["filesize"] = MEDIA_VOICE_MAX_BYTES + 1;
+    root["total"] = FileChunkTotal(MEDIA_VOICE_MAX_BYTES + 1);
+    EXPECT_TRUE(ParseFileChunk(root, chunk));
+}

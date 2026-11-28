@@ -67,40 +67,73 @@ FileTransferMgr::~FileTransferMgr()
 
 QString FileTransferMgr::SendFile(int to_uid, const QString& path, QString* error)
 {
-    // a rejection before the first byte has no file id for the caller to match a bubble to,
-    // so it also hands the reason back directly
-    const auto reject = [this, error](const QString& reason) {
+    return StartSend(to_uid, path, QString(), QString(), error);
+}
+
+QString FileTransferMgr::SendMedia(int to_uid, const QString& path, const QString& file_id,
+                                   const QString& kind, QString* error)
+{
+    const auto reject = [this, error](const QString& id, const QString& reason) {
         if (error != nullptr)
             *error = reason;
-        emit sig_send_failed(QString(), reason);
+        emit sig_send_failed(id, reason);
+        return QString();
+    };
+
+    if (!IsMediaKind(kind))
+        return reject(file_id, QStringLiteral("媒体类型无效"));
+    if (!IsValidMediaId(file_id))
+        return reject(file_id, QStringLiteral("消息 ID 无效"));
+    return StartSend(to_uid, path, file_id, kind, error);
+}
+
+QString FileTransferMgr::StartSend(int to_uid, const QString& path, const QString& file_id,
+                                   const QString& kind, QString* error)
+{
+    // a rejection before the first byte has no file id for the caller to match a bubble to,
+    // so it also hands the reason back directly
+    const auto reject = [this, error](const QString& id, const QString& reason) {
+        if (error != nullptr)
+            *error = reason;
+        emit sig_send_failed(id, reason);
         return QString();
     };
 
     if (to_uid <= 0)
-        return reject(QStringLiteral("对方不在线"));
+        return reject(file_id, QStringLiteral("对方不在线"));
 
     QFileInfo info(path);
     if (!info.exists() || !info.isFile())
     {
-        return reject(QStringLiteral("文件不存在"));
+        return reject(file_id, QStringLiteral("文件不存在"));
     }
     if (info.size() <= 0)
     {
-        return reject(QStringLiteral("不能发送空文件"));
+        return reject(file_id, QStringLiteral("不能发送空文件"));
     }
-    if (info.size() > MAX_FILE_BYTES)
+
+    const qint64 max_size =
+        kind == QStringLiteral("voice") ? MEDIA_VOICE_MAX_BYTES : MAX_FILE_BYTES;
+    if (info.size() > max_size)
     {
-        return reject(QStringLiteral("文件超过 100 MB"));
+        return reject(file_id, kind.isEmpty() ? QStringLiteral("文件超过 100 MB")
+                                              : QStringLiteral("媒体文件超过大小限制"));
     }
 
     const QString name = SanitizeFileName(info.fileName());
     if (name.isEmpty())
     {
-        return reject(QStringLiteral("文件名无效"));
+        return reject(file_id, QStringLiteral("文件名无效"));
+    }
+    if (!kind.isEmpty() &&
+        !IsValidMediaExtension(kind, QFileInfo(name).suffix().toLower()))
+    {
+        return reject(file_id, QStringLiteral("媒体文件格式不支持"));
     }
 
     auto out = std::make_shared<OutgoingFile>();
-    out->file_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    out->file_id = file_id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : file_id;
+    out->kind = kind;
     out->to_uid = to_uid;
     out->name = name;
     out->size = info.size();
@@ -110,14 +143,14 @@ QString FileTransferMgr::SendFile(int to_uid, const QString& path, QString* erro
     out->file.setFileName(path);
     if (!out->file.open(QIODevice::ReadOnly))
     {
-        return reject(QStringLiteral("无法读取文件"));
+        return reject(out->file_id, QStringLiteral("无法读取文件"));
     }
 
-    const QString file_id = out->file_id;
-    _sending.insert(file_id, out);
+    const QString send_id = out->file_id;
+    _sending.insert(send_id, out);
     Pump(*out);
     // Pump fails the transfer itself when the first read or write goes wrong
-    return _sending.contains(file_id) ? file_id : QString();
+    return _sending.contains(send_id) ? send_id : QString();
 }
 
 void FileTransferMgr::Pump(OutgoingFile& out)
@@ -143,6 +176,8 @@ void FileTransferMgr::Pump(OutgoingFile& out)
         obj["filesize"] = static_cast<int>(out.size);
         obj["index"] = index;
         obj["total"] = out.total;
+        if (!out.kind.isEmpty())
+            obj["kind"] = out.kind;
         obj["data"] = QString::fromLatin1(chunk.toBase64());
 
         out.in_flight.insert(index);
@@ -202,6 +237,7 @@ void FileTransferMgr::slot_file_rsp(int error, const QString& file_id, int index
 void FileTransferMgr::slot_file_chunk(const QJsonObject& obj)
 {
     const QString file_id = obj["fileid"].toString();
+    const QString kind = obj.value("kind").toString();
     const QString name = SanitizeFileName(obj["filename"].toString());
     const int from_uid = obj["fromuid"].toInt();
     const int to_uid = obj["touid"].toInt();
@@ -209,28 +245,41 @@ void FileTransferMgr::slot_file_chunk(const QJsonObject& obj)
     const int index = obj["index"].toInt(-1);
     const int total = obj["total"].toInt(-1);
 
-    if (file_id.isEmpty() || name.isEmpty() || from_uid <= 0 || size <= 0 || size > MAX_FILE_BYTES ||
+    if (!kind.isEmpty() && !IsMediaKind(kind))
+    {
+        qDebug() << "drop unknown media kind" << kind;
+        return;
+    }
+    const qint64 max_size =
+        kind == QStringLiteral("voice") ? MEDIA_VOICE_MAX_BYTES : MAX_FILE_BYTES;
+    if (file_id.isEmpty() || name.isEmpty() || from_uid <= 0 || size <= 0 || size > max_size ||
         total != ChunkCount(size) || index < 0 || index >= total)
     {
         qDebug() << "drop malformed file chunk" << file_id << index;
+        return;
+    }
+    if (!kind.isEmpty() &&
+        !IsValidMediaExtension(kind, QFileInfo(name).suffix().toLower()))
+    {
+        qDebug() << "drop media chunk with unsupported extension" << file_id;
         return;
     }
 
     auto it = _receiving.find(file_id);
     if (it == _receiving.end())
     {
-        auto opened = OpenIncoming(file_id, from_uid, to_uid, name, size, total);
+        auto opened = OpenIncoming(file_id, from_uid, to_uid, name, size, total, kind);
         if (!opened)
         {
             emit sig_recv_failed(file_id, QStringLiteral("无法保存文件"));
             return;
         }
         it = _receiving.insert(file_id, opened);
-        emit sig_recv_started(file_id, from_uid, name, size);
+        emit sig_recv_started(file_id, from_uid, name, size, kind);
     }
 
     auto inc = it.value();
-    if (inc->size != size || inc->total != total)
+    if (inc->size != size || inc->total != total || inc->kind != kind)
     {
         FailRecv(file_id, QStringLiteral("文件信息不一致"));
         return;
@@ -419,20 +468,35 @@ void FileTransferMgr::FailRecv(const QString& file_id, const QString& reason)
 
 std::shared_ptr<IncomingFile> FileTransferMgr::OpenIncoming(const QString& file_id, int from_uid,
                                                             int to_uid, const QString& name, qint64 size,
-                                                            int total)
+                                                            int total, const QString& kind)
 {
-    const QString dir = DefaultSaveDir();
-    if (!QDir().mkpath(dir))
-        return nullptr;
-
     auto inc = std::make_shared<IncomingFile>();
     inc->file_id = file_id;
+    inc->kind = kind;
     inc->from_uid = from_uid;
     inc->to_uid = to_uid;
     inc->name = name;
     inc->size = size;
     inc->total = total;
-    inc->path = UniquePath(dir, name);
+
+    if (!kind.isEmpty())
+    {
+        // media is keyed by its message id and a whitelisted extension, so the remote name
+        // never becomes part of the path
+        inc->path = MediaCachePath(false, file_id, name, kind);
+        if (inc->path.isEmpty())
+            return nullptr;
+        if (!QDir().mkpath(QFileInfo(inc->path).absolutePath()))
+            return nullptr;
+    }
+    else
+    {
+        const QString dir = DefaultSaveDir();
+        if (!QDir().mkpath(dir))
+            return nullptr;
+        inc->path = UniquePath(dir, name);
+    }
+
     inc->last_chunk = Now();
     inc->file.setFileName(inc->path + ".part");
     // ReadWrite at a fresh path: sizes are only known once the last chunk lands
@@ -457,7 +521,7 @@ void FileTransferMgr::FinishRecv(const QString& file_id)
         emit sig_recv_failed(file_id, QStringLiteral("无法保存文件"));
         return;
     }
-    emit sig_recv_finished(file_id, inc->from_uid, inc->name, inc->path);
+    emit sig_recv_finished(file_id, inc->from_uid, inc->name, inc->path, inc->kind);
 }
 
 bool FileTransferMgr::IsPeerUnavailableError(int error)
@@ -525,6 +589,37 @@ QString FileTransferMgr::DefaultSaveDir()
     if (base.isEmpty())
         base = QDir::homePath();
     return base + "/WeChat/files";
+}
+
+bool FileTransferMgr::IsValidMediaId(const QString& id)
+{
+    if (id.isEmpty() || id.size() > 64)
+        return false;
+    for (QChar c : id)
+    {
+        const ushort u = c.unicode();
+        const bool ok = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
+                        u == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+QString FileTransferMgr::MediaCachePath(bool outgoing, const QString& file_id, const QString& name,
+                                        const QString& kind)
+{
+    if (!IsValidMediaId(file_id) || !IsMediaKind(kind))
+        return QString();
+
+    const QString ext = QFileInfo(name).suffix().toLower();
+    if (!IsValidMediaExtension(kind, ext))
+        return QString();
+
+    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (base.isEmpty())
+        base = QDir::homePath() + "/.wechat";
+    return base + "/media/" + (outgoing ? "outgoing" : "incoming") + "/" + file_id + "." + ext;
 }
 
 QString FileTransferMgr::UniquePath(const QString& dir, const QString& name)

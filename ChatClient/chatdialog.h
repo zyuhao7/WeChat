@@ -85,8 +85,9 @@ public slots:
 
     // a file never arrives as a message: the transfer manager reports the chunk stream and
     // the dialog turns its first and last events into a chat-list entry
-    void slot_file_recv_started(QString file_id, int from_uid, QString name, qint64 size);
-    void slot_file_recv_finished(QString file_id, int from_uid, QString name, QString path);
+    void slot_file_recv_started(QString file_id, int from_uid, QString name, qint64 size, QString kind);
+    void slot_file_recv_finished(QString file_id, int from_uid, QString name, QString path,
+                                 QString kind);
 };
 
 #endif // CHATDIALOG_H

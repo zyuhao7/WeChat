@@ -801,7 +801,7 @@ replaced by that document and removed.
 
 ## 12. Tutorial Progress (gitbookcpp.llfc.club day01–day45)
 
-The project is implemented lesson by lesson. Current progress reaches **day38**, with day31
+The project is implemented lesson by lesson. Current progress reaches **day39**, with day31
 (file transfer), day32 (distributed lock) and day41 (Qt packet reassembly) also done early. day30
 is interview-only, no code.
 
@@ -822,7 +822,7 @@ is interview-only, no code.
 [x] day36     Qt avatar cropping                                        → CropDialog (saved locally per uid)
 [x] day37     chat message persistence                                  → chat_message + ID_GET_CHAT_HISTORY_REQ/RSP
 [x] day38     resumable transfer                                        → FileTransferMgr in-session resume, incl. peer node restart
-[ ] day39     multimedia messages (voice/video)
+[x] day39     voice messages                                          → type/meta on 1017/1019 + kind on 1025/1027
 [x] day40     distributed transaction deadlock analysis                 → ordered dual insert + 1213/1205 retry
 [x] day41     Qt packet reassembly analysis                             → tcpmgr _b_recv_pending
 [ ] day42     notify client to async-download chat images
@@ -831,8 +831,15 @@ is interview-only, no code.
 [ ] day45     WebRTC signaling server for video calls
 ```
 
-**Suggested next order**: `day39 multimedia` → `day42-43 image async download / chat resources` →
-`day44-45 WebRTC audio/video`.
+**Suggested next order**: `day42-43 image async download / chat resources` → `day44-45 WebRTC
+audio/video`.
+
+> Voice messages reuse the existing ids: the 1017 metadata (type=voice + meta) is
+> stored in `chat_message.msg_type/media_meta` and acknowledged before the 1025 chunks start;
+> 1019/1029 carry type/meta and 1025/1027 carry `kind`. **Media bytes are never stored on the
+> server** — they are relayed only and kept in the sender/receiver local media cache keyed by
+> `msgid`, so an offline receiver sees a history placeholder ("未接收") until a live transfer
+> succeeds. Limits: voice ≤2 MB/60 s, metadata ≤512 bytes.
 
 > The sender's ChatServer persists each message **before** forwarding, so an offline peer pulls
 > it back when the conversation opens. Opening a chat loads the newest 50 rows; scrolling to the

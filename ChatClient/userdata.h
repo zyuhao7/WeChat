@@ -2,9 +2,12 @@
 #define USERDATA_H
 #include <QString>
 #include <memory>
+#include <QDebug>
 #include <QJsonArray>
+#include <QStringList>
 #include <vector>
 #include <QJsonObject>
+#include "global.h"
 
 class SearchInfo
 {
@@ -182,11 +185,85 @@ struct TextChatData
     QString _msg_content;
     int _from_uid;
     int _to_uid;
-    QString _msg_type; // "text" or "file"; a file message carries its name in _msg_content
+    QString _msg_type; // "text" / "voice"; a local file message uses "file"
     qint64 _file_size = 0;
     QString _local_path; // where the file landed, empty until a transfer finishes
     qint64 _seq = 0;     // database id once the history was loaded; 0 means local-only
+    int _duration_ms = 0;
 };
+
+inline bool IsMediaKind(const QString& type)
+{
+    return type == QStringLiteral("voice");
+}
+
+inline bool IsValidMediaFileName(const QString& name)
+{
+    if (name.isEmpty() || name.toUtf8().size() > MAX_FILE_NAME_BYTES)
+        return false;
+    if (name == QStringLiteral(".") || name == QStringLiteral(".."))
+        return false;
+    for (QChar c : name)
+    {
+        const ushort u = c.unicode();
+        if (u < 0x20 || u == 0x7f || u == '/' || u == '\\' || u == ':')
+            return false;
+    }
+    return true;
+}
+
+inline bool IsValidMediaExtension(const QString& type, const QString& ext)
+{
+    static const QStringList voice_exts = {QStringLiteral("ogg"), QStringLiteral("wav"),
+                                           QStringLiteral("mp3"), QStringLiteral("m4a")};
+    if (!IsMediaKind(type))
+        return false;
+    return voice_exts.contains(ext.toLower());
+}
+
+// Shared by the live 1019 path and the 1029 history path so both reject the same frames.
+inline bool ParseTextChatItem(const QJsonObject& obj, int from_uid, int to_uid,
+                              std::shared_ptr<TextChatData>& out)
+{
+    const QString msgid = obj.value(QStringLiteral("msgid")).toString();
+    const QString content = obj.value(QStringLiteral("content")).toString();
+    if (msgid.isEmpty() || msgid.toUtf8().size() > 64 || content.toUtf8().size() > 2048)
+        return false;
+
+    QString type = obj.value(QStringLiteral("type")).toString();
+    if (type.isEmpty())
+        type = QStringLiteral("text");
+    if (type != QStringLiteral("text") && !IsMediaKind(type))
+        return false;
+
+    auto msg = std::make_shared<TextChatData>(msgid, content, from_uid, to_uid, type);
+    if (type == QStringLiteral("text"))
+    {
+        out = std::move(msg);
+        return true;
+    }
+    if (content.isEmpty())
+        return false;
+
+    const QJsonObject meta = obj.value(QStringLiteral("meta")).toObject();
+    if (meta.value(QStringLiteral("fileid")).toString() != msgid)
+        return false;
+    const QString name = meta.value(QStringLiteral("name")).toString();
+    if (!IsValidMediaFileName(name))
+        return false;
+
+    const qint64 size = static_cast<qint64>(meta.value(QStringLiteral("size")).toDouble());
+    const int duration_ms = meta.value(QStringLiteral("duration_ms")).toInt();
+
+    if (size <= 0 || size > MEDIA_VOICE_MAX_BYTES || duration_ms <= 0 ||
+        duration_ms > MEDIA_VOICE_MAX_MS)
+        return false;
+
+    msg->_file_size = size;
+    msg->_duration_ms = duration_ms;
+    out = std::move(msg);
+    return true;
+}
 
 struct TextChatMsg
 {
@@ -197,9 +274,12 @@ struct TextChatMsg
         for (auto msg_data : arrays)
         {
             auto msg_obj = msg_data.toObject();
-            auto content = msg_obj["content"].toString();
-            auto msgid = msg_obj["msgid"].toString();
-            auto msg_ptr = std::make_shared<TextChatData>(msgid, content, fromuid, touid);
+            std::shared_ptr<TextChatData> msg_ptr;
+            if (!ParseTextChatItem(msg_obj, fromuid, touid, msg_ptr))
+            {
+                qWarning() << "drop malformed chat item" << msg_obj.value("msgid").toString();
+                continue;
+            }
             _chat_msgs.push_back(msg_ptr);
         }
     }

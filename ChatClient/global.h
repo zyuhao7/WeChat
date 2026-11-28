@@ -56,6 +56,13 @@ const int FILE_CHUNK_BYTES = 1024;
 const qint64 MAX_FILE_BYTES = 100LL * 1024 * 1024;
 const int MAX_FILE_NAME_BYTES = 128;
 
+// Short media messages reuse the file-chunk relay; the server enforces the same limits.
+const qint64 MEDIA_VOICE_MAX_BYTES = 2LL * 1024 * 1024;
+const int MEDIA_VOICE_MAX_MS = 60 * 1000;
+
+// 0:07, 1:05 — used by media bubbles and the sidebar preview
+QString FormatDuration(int duration_ms);
+
 enum Modules
 {
     REGISTERMOD = 0,

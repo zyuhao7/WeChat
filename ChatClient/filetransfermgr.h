@@ -22,6 +22,7 @@
 struct OutgoingFile
 {
     QString file_id;
+    QString kind; // "" / "voice"
     int to_uid = 0;
     QString name;
     qint64 size = 0;
@@ -52,6 +53,7 @@ struct OutgoingFile
 struct IncomingFile
 {
     QString file_id;
+    QString kind; // "" / "voice"
     int from_uid = 0;
     int to_uid = 0;
     QString name;
@@ -74,11 +76,18 @@ public:
     // Returns the id the transfer is tracked under, or an empty string when the file was
     // rejected before a byte went out; the reason is then left in error when it is non-null.
     QString SendFile(int to_uid, const QString& path, QString* error = nullptr);
+    // Media keeps the message id as the transfer id, so history and the chunk stream agree.
+    QString SendMedia(int to_uid, const QString& path, const QString& file_id, const QString& kind,
+                      QString* error = nullptr);
 
     static QString SanitizeFileName(const QString& name);
     static int ChunkCount(qint64 size);
     static qint64 ChunkLength(qint64 size, int index);
     static QString DefaultSaveDir();
+    // Media is stored under <AppData>/media/<direction>/<msgid>.<ext>, never under a remote name.
+    static QString MediaCachePath(bool outgoing, const QString& file_id, const QString& name,
+                                  const QString& kind);
+    static bool IsValidMediaId(const QString& id);
     // A chunk the server could not hand to a live receiver: keep it and retry.
     static bool IsPeerUnavailableError(int error);
 
@@ -94,13 +103,15 @@ signals:
     void sig_send_progress(QString file_id, int percent);
     void sig_send_finished(QString file_id);
     void sig_send_failed(QString file_id, QString reason);
-    void sig_recv_started(QString file_id, int from_uid, QString name, qint64 size);
+    void sig_recv_started(QString file_id, int from_uid, QString name, qint64 size, QString kind);
     void sig_recv_progress(QString file_id, int percent);
-    void sig_recv_finished(QString file_id, int from_uid, QString name, QString path);
+    void sig_recv_finished(QString file_id, int from_uid, QString name, QString path, QString kind);
     void sig_recv_failed(QString file_id, QString reason);
 
 private:
     FileTransferMgr();
+    QString StartSend(int to_uid, const QString& path, const QString& file_id, const QString& kind,
+                      QString* error);
     void Pump(OutgoingFile& out);
     void PauseAll();
     void ResumeAll();
@@ -108,7 +119,8 @@ private:
     void FailSend(const QString& file_id, const QString& reason);
     void FailRecv(const QString& file_id, const QString& reason);
     std::shared_ptr<IncomingFile> OpenIncoming(const QString& file_id, int from_uid, int to_uid,
-                                               const QString& name, qint64 size, int total);
+                                               const QString& name, qint64 size, int total,
+                                               const QString& kind);
     void FinishRecv(const QString& file_id);
     static QString UniquePath(const QString& dir, const QString& name);
 

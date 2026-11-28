@@ -1,4 +1,4 @@
-QT     += core gui  network websockets
+QT     += core gui  network websockets multimedia
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 
@@ -7,6 +7,11 @@ CONFIG += c++17
 # The Fluent toolkit and the shared client sources are built once by
 # ChatClient.pro as static libs; this project only adds main().
 LIBS += -L$$OUT_PWD/lib -lchatcore -lElaWidgetTools
+win32-msvc* {
+    PRE_TARGETDEPS += $$OUT_PWD/lib/chatcore.lib $$OUT_PWD/lib/ElaWidgetTools.lib
+} else {
+    PRE_TARGETDEPS += $$OUT_PWD/lib/libchatcore.a $$OUT_PWD/lib/libElaWidgetTools.a
+}
 include(third_party/ElaWidgetTools/ElaWidgetToolsDep.pri)
 
 # The following define makes your compiler emit warnings if you use
